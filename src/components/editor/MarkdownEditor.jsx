@@ -24,7 +24,10 @@ import useSettingsStore, { editorWidthValue, normalizeViewMode } from "../../sto
 import { renderMarkdownPreview } from "./markdownPreview";
 import { parseHeadings } from "../../utils/headings";
 import { saveMarkdownFile } from "../../utils/fileSystem";
-import { isolateBidiRuns } from "../../utils/bidi";
+import { isolateBidiRuns, resolvePropertiesDirection } from "../../utils/bidi";
+import { slugify } from "../../utils/slugify";
+import { countWords } from "../../utils/workspaceStats";
+import { getNoteProperties } from "../../utils/frontmatter";
 import { setAttachmentContext } from "../../utils/attachments";
 import { copyText } from "../../utils/clipboard";
 import { copyDroppedImages, saveImageAttachment } from "../../utils/attachmentSaver";
@@ -40,18 +43,10 @@ const NotePropertiesPanel = lazy(() => import("./NotePropertiesPanel"));
 
 // Lazy-load mermaid only when needed (large dependency ~1.5MB)
 let mermaidPromise = null;
+let lastReadMermaidTheme = null;
 const getMermaid = () => {
   if (!mermaidPromise) {
-    mermaidPromise = import("mermaid").then((m) => {
-      const isDark = document.documentElement.getAttribute("data-theme") !== "light";
-      m.default.initialize({
-        startOnLoad: false,
-        theme: isDark ? "dark" : "default",
-        securityLevel: "strict",
-        fontFamily: "inherit",
-      });
-      return m.default;
-    });
+    mermaidPromise = import("mermaid").then((m) => m.default);
   }
   return mermaidPromise;
 };
@@ -99,6 +94,8 @@ const MarkdownEditor = forwardRef((props, ref) => {
     vimVisualLineMotion,
     keymaps,
     attachmentFolder,
+    textDirection: globalTextDirection,
+    imageLinkStyle,
     editorViewMode,
     setEditorViewMode,
   } = useSettingsStore();
@@ -162,10 +159,11 @@ const MarkdownEditor = forwardRef((props, ref) => {
         notePath: currentNoteFilePath,
         vaultRoot: rootFolderPath,
         attachmentFolder,
+        imageLinkStyle,
       });
       return imageMarkdown;
     },
-    [currentNoteFilePath, rootFolderPath, attachmentFolder]
+    [currentNoteFilePath, rootFolderPath, attachmentFolder, imageLinkStyle]
   );
 
   const handleImageError = useCallback(
@@ -189,6 +187,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
           notePath: currentNoteFilePath,
           vaultRoot: rootFolderPath,
           attachmentFolder,
+          imageLinkStyle,
         });
         if (links.length === 0) return;
 
@@ -211,7 +210,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
         handleImageError(error);
       }
     },
-    [currentNoteFilePath, rootFolderPath, attachmentFolder, handleImageError]
+    [currentNoteFilePath, rootFolderPath, attachmentFolder, imageLinkStyle, handleImageError]
   );
 
   useExternalImageDrop({
@@ -413,13 +412,15 @@ const MarkdownEditor = forwardRef((props, ref) => {
     };
   }, []);
 
-  // Vim mode status callback handler
+  // Vim mode status callback handler (deduplicated so unchanged mode never triggers re-render)
   const handleVimModeChange = useCallback((vimStatus) => {
-    setVimModeStatus(vimStatus);
+    setVimModeStatus((prev) =>
+      prev.mode === vimStatus.mode && prev.keyBuffer === vimStatus.keyBuffer ? prev : vimStatus
+    );
   }, []);
 
   const flushPendingNoteUpdate = useCallback(
-    (noteId = currentNoteId, content = markdown) => {
+    (noteId = currentNoteId, content = markdownRef.current) => {
       if (!noteId) return;
 
       if (updateTimerRef.current) {
@@ -433,7 +434,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
         localEditNoteIdRef.current = null;
       }
     },
-    [currentNoteId, markdown, updateNote]
+    [currentNoteId, updateNote]
   );
 
   // The store writes notes on its own schedule and from places this component
@@ -442,7 +443,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
   // the store is handed a way to drain that gap before it writes.
   useEffect(() => registerPendingEditFlusher(flushPendingNoteUpdate), [flushPendingNoteUpdate]);
 
-  // Manual save function
+  // Manual save function (reads markdownRef.current so Cmd+S listener doesn't thrash per keystroke)
   const handleSave = useCallback(async () => {
     if (htmlEditorRef.current && isHtmlCurrent) {
       await htmlEditorRef.current.save();
@@ -451,13 +452,14 @@ const MarkdownEditor = forwardRef((props, ref) => {
     if (!currentNoteId || isSaving) return;
 
     const currentNote = getCurrentNote();
+    const latestMarkdown = markdownRef.current;
 
     // Unsaved scratch buffer → Save-As (pick a path), then it becomes a real file.
     if (!currentNote?.filePath) {
-      flushPendingNoteUpdate(currentNoteId, markdown);
+      flushPendingNoteUpdate(currentNoteId, latestMarkdown);
       setIsSaving(true);
       try {
-        const savedPath = await saveMarkdownFile(markdown, null);
+        const savedPath = await saveMarkdownFile(latestMarkdown, null);
         if (savedPath) {
           updateNotePath(currentNoteId, savedPath);
           setShowSavedIndicator(true);
@@ -476,7 +478,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
 
     setIsSaving(true);
     try {
-      flushPendingNoteUpdate(currentNoteId, markdown);
+      flushPendingNoteUpdate(currentNoteId, latestMarkdown);
       await saveCurrentNoteToDisk();
       // Note: dirty state is cleared in the store by saveCurrentNoteToDisk
 
@@ -499,7 +501,6 @@ const MarkdownEditor = forwardRef((props, ref) => {
   }, [
     currentNoteId,
     isSaving,
-    markdown,
     getCurrentNote,
     flushPendingNoteUpdate,
     saveCurrentNoteToDisk,
@@ -681,70 +682,72 @@ const MarkdownEditor = forwardRef((props, ref) => {
     view.focus();
   };
 
+  // Effective text direction: per-note frontmatter (`dir: rtl` / `rtl: true`) overrides global setting.
+  const effectiveTextDirection = useMemo(() => {
+    const props = getNoteProperties(debouncedMarkdown);
+    return resolvePropertiesDirection(props) || globalTextDirection || "auto";
+  }, [debouncedMarkdown, globalTextDirection]);
+
   // Memoize preview HTML - only recalculate when debouncedMarkdown changes
   const previewHtml = useMemo(() => {
     if (viewMode !== "read") return { __html: "" };
     try {
       // Use debouncedMarkdown to avoid expensive parsing on every keystroke
       const safeMarkdown = debouncedMarkdown || "";
-      return { __html: renderMarkdownPreview(safeMarkdown) };
+      return {
+        __html: renderMarkdownPreview(safeMarkdown, { textDirection: effectiveTextDirection }),
+      };
     } catch (error) {
       console.error("Markdown rendering error:", error);
       return { __html: "<p>Error rendering markdown</p>" };
     }
     // `currentNoteFilePath` is a dependency because it decides what a relative
     // image path resolves to, even when the markdown itself is unchanged.
-  }, [viewMode, debouncedMarkdown, currentNoteFilePath, rootFolderPath]);
+  }, [viewMode, debouncedMarkdown, currentNoteFilePath, rootFolderPath, effectiveTextDirection]);
 
-  // Memoize status bar calculations - only recalculate when debouncedMarkdown changes
+  // Cached headings for Read-mode scroll sync (avoids re-parsing the whole doc on every scroll frame).
+  const cachedHeadings = useMemo(() => parseHeadings(debouncedMarkdown), [debouncedMarkdown]);
+  const cachedHeadingsRef = useRef(cachedHeadings);
+  cachedHeadingsRef.current = cachedHeadings;
+
+  // Memoize status bar calculations - zero-allocation word counter
   const statusBarStats = useMemo(() => {
     const text = debouncedMarkdown || "";
-    const words = text
-      .trim()
-      .split(/\s+/)
-      .filter((w) => w.length > 0);
+    const wordCount = countWords(text);
     const paragraphs = text.split(/\n{2,}/).filter((block) => block.trim().length > 0);
     return {
-      wordCount: words.length,
+      wordCount,
       charCount: text.length,
       paragraphCount: paragraphs.length,
-      readTime: Math.ceil(words.length / 200),
+      readTime: Math.ceil(wordCount / 200),
     };
   }, [debouncedMarkdown]);
 
-  // Isolate mixed-direction runs in the rendered preview. `dir="auto"` on each
-  // block only picks a base direction; without isolation the neutral characters
-  // between an English and a Persian phrase get reordered and the line becomes
-  // unreadable. Runs before the checkbox/mermaid effects so they see final DOM.
+  // Isolate mixed-direction runs in the rendered preview (scoped to previewPaneRef).
   useEffect(() => {
     if (viewMode !== "read") return;
-    const container = document.querySelector(".markdown-preview");
+    const container = previewPaneRef.current?.querySelector(".markdown-preview");
     if (!container) return;
     isolateBidiRuns(container);
   }, [previewHtml, viewMode]);
 
-  // Handle interactive checkboxes in preview - use debouncedMarkdown to avoid running on every keystroke
+  // Handle interactive checkboxes in preview - use debouncedMarkdown & proper listener cleanup
   useEffect(() => {
-    // Only the rendered Read view uses these DOM checkboxes; Live mode toggles
-    // tasks via its own CodeMirror widget.
-    if (viewMode !== "read") return;
+    if (viewMode !== "read") return undefined;
 
-    const container = document.querySelector(".markdown-preview");
-    if (!container) return;
+    const container = previewPaneRef.current?.querySelector(".markdown-preview");
+    if (!container) return undefined;
 
-    const checkboxes = container.querySelectorAll('input[type="checkbox"]');
+    const checkboxes = container.querySelectorAll('input[type="checkbox"]:not(.md-task-custom)');
+    const cleanups = [];
 
     const handleCheckboxChange = (index) => {
-      const regex = /^(\s*)[-*+]\s+\[([ x])\]/gm;
-      let newMarkdown = markdown;
-
-      // We'll rebuild the string to avoid index calculation errors with multiple matches
+      const regex = /^(\s*)[-*+]\s+\[([ xX])\]/gm;
       let matchCount = 0;
-      newMarkdown = newMarkdown.replace(regex, (fullMatch, indent, currentState) => {
+      const newMarkdown = markdownRef.current.replace(regex, (fullMatch, _indent, currentState) => {
         if (matchCount === index) {
           matchCount++;
           const newState = currentState === " " ? "x" : " ";
-          // Preserve exact formatting
           return fullMatch.replace(`[${currentState}]`, `[${newState}]`);
         }
         matchCount++;
@@ -763,13 +766,13 @@ const MarkdownEditor = forwardRef((props, ref) => {
       };
 
       checkbox.addEventListener("change", listener);
+      cleanups.push(() => checkbox.removeEventListener("change", listener));
     });
 
-    // Cleanup not strictly necessary for innerHTML replacements but good for safety
     return () => {
-      // interactive elements are destroyed on next render
+      cleanups.forEach((fn) => fn());
     };
-  }, [debouncedMarkdown, viewMode]); // Use debouncedMarkdown instead of markdown
+  }, [debouncedMarkdown, viewMode]);
 
   // Copy button on Read-mode code blocks. Live mode wires its own button inside
   // the widget (see `attachCodeChrome`), so this is scoped to the Read pane
@@ -810,11 +813,11 @@ const MarkdownEditor = forwardRef((props, ref) => {
     return () => container.removeEventListener("click", handleCopyClick);
   }, [debouncedMarkdown, viewMode, addNotification]); // Use debouncedMarkdown instead of markdown
 
-  // Render mermaid diagrams after preview HTML is in the DOM
+  // Render mermaid diagrams after preview HTML is in the DOM (scoped to previewPaneRef)
   useEffect(() => {
     if (viewMode !== "read") return;
 
-    const container = document.querySelector(".markdown-preview");
+    const container = previewPaneRef.current?.querySelector(".markdown-preview");
     if (!container) return;
 
     const mermaidElements = container.querySelectorAll(".mermaid");
@@ -822,14 +825,17 @@ const MarkdownEditor = forwardRef((props, ref) => {
 
     getMermaid()
       .then((mermaid) => {
-        // Re-initialize with current theme before rendering
         const isDark = document.documentElement.getAttribute("data-theme") !== "light";
-        mermaid.initialize({
-          startOnLoad: false,
-          theme: isDark ? "dark" : "default",
-          securityLevel: "strict",
-          fontFamily: "inherit",
-        });
+        const theme = isDark ? "dark" : "default";
+        if (lastReadMermaidTheme !== theme) {
+          lastReadMermaidTheme = theme;
+          mermaid.initialize({
+            startOnLoad: false,
+            theme,
+            securityLevel: "strict",
+            fontFamily: "inherit",
+          });
+        }
         mermaid.run({ nodes: mermaidElements }).catch((err) => {
           console.error("Mermaid rendering failed:", err);
         });
@@ -839,10 +845,90 @@ const MarkdownEditor = forwardRef((props, ref) => {
       });
   }, [debouncedMarkdown, viewMode]);
 
+  const scrollToSubpath = useCallback((subpath) => {
+    if (!subpath) return;
+    const isBlock = subpath.startsWith("^");
+    const targetId = isBlock ? `block-${subpath.slice(1)}` : slugify(subpath);
+
+    // Try Read preview DOM first
+    const previewContainer = previewPaneRef.current?.querySelector(".markdown-preview");
+    if (previewContainer && targetId) {
+      const el = previewContainer.querySelector(`#${CSS.escape(targetId)}`);
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "start" });
+        return;
+      }
+    }
+
+    // Try CodeMirror editor (Live / Source mode)
+    const view = editorRef.current?.getView?.();
+    if (!view) return;
+    const text = view.state.doc.toString();
+    if (isBlock) {
+      const needle = subpath;
+      const idx = text.indexOf(needle);
+      if (idx >= 0) {
+        editorRef.current.scrollToPosition(idx);
+      }
+      return;
+    }
+    const headings = parseHeadings(text);
+    const match = headings.find((h) => h.id === targetId);
+    if (match) {
+      const lineObj = view.state.doc.line(Math.min(match.line, view.state.doc.lines));
+      editorRef.current.scrollToPosition(lineObj.from);
+    }
+  }, []);
+
+  const navigateWikiLink = useCallback(
+    (rawTarget) => {
+      if (!rawTarget) return;
+      const hashIdx = rawTarget.indexOf("#");
+      const noteTarget = (hashIdx >= 0 ? rawTarget.slice(0, hashIdx) : rawTarget).trim();
+      const subpath = hashIdx >= 0 ? rawTarget.slice(hashIdx + 1).trim() : "";
+
+      // Same-note heading or block link: `[[#Heading]]` / `[[#^block-id]]`
+      if (!noteTarget && subpath) {
+        scrollToSubpath(subpath);
+        return;
+      }
+
+      const existing = findNoteByLinkTarget(noteTarget);
+      if (existing) {
+        selectNote(existing.id);
+        if (subpath) {
+          setTimeout(() => scrollToSubpath(subpath), 180);
+        }
+        return;
+      }
+
+      if (!rootFolderPath) {
+        addNotification("Open or create a workspace folder before creating linked notes.", "info");
+        return;
+      }
+
+      setPendingNoteName(noteTarget);
+      setShowCreateNoteModal(true);
+    },
+    [findNoteByLinkTarget, rootFolderPath, selectNote, addNotification, scrollToSubpath]
+  );
+
   const handlePreviewClick = useCallback(
     (event) => {
       const target = event.target;
       if (!(target instanceof HTMLElement)) return;
+
+      // Clicking an inline #tag pill toggles that tag filter in the sidebar
+      const tagLink = target.closest("a.md-tag[data-tag]");
+      if (tagLink) {
+        event.preventDefault();
+        event.stopPropagation();
+        const tag = tagLink.getAttribute("data-tag");
+        if (tag) {
+          useNotesStore.getState().toggleTagFilter?.(tag.toLowerCase());
+        }
+        return;
+      }
 
       // Handle anchor links (e.g., [Text](#heading-id)) — scroll preview to heading
       const anchorLink = target.closest('a[href^="#"]');
@@ -867,24 +953,9 @@ const MarkdownEditor = forwardRef((props, ref) => {
       event.stopPropagation();
 
       const linkTarget = anchor.getAttribute("data-wikilink-target");
-      if (!linkTarget) return;
-
-      const existing = findNoteByLinkTarget(linkTarget);
-      if (existing) {
-        selectNote(existing.id);
-        return;
-      }
-
-      if (!rootFolderPath) {
-        addNotification("Open or create a workspace folder before creating linked notes.", "info");
-        return;
-      }
-
-      // Show modal to create new note
-      setPendingNoteName(linkTarget);
-      setShowCreateNoteModal(true);
+      navigateWikiLink(linkTarget);
     },
-    [findNoteByLinkTarget, rootFolderPath, selectNote, addNotification]
+    [navigateWikiLink]
   );
 
   const handleCreateNoteFromLink = useCallback(
@@ -904,7 +975,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
         }
       }
     },
-    [createNote, selectNote, addNotification]
+    [createNote, selectNote, addNotification, setShowWorkspaceModal]
   );
 
   // Handle TOC header click - scroll to line in editor and preview
@@ -912,7 +983,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
     (header) => {
       // Scroll editor to the header line
       if (editorRef.current) {
-        const lines = markdown.split("\n");
+        const lines = markdownRef.current.split("\n");
         let position = 0;
         for (let i = 0; i < header.line - 1 && i < lines.length; i++) {
           position += lines[i].length + 1; // +1 for newline
@@ -922,7 +993,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
 
       // Also scroll preview to the heading anchor if visible
       if (viewMode === "read") {
-        const previewContainer = document.querySelector(".markdown-preview");
+        const previewContainer = previewPaneRef.current?.querySelector(".markdown-preview");
         if (previewContainer && header.id) {
           const targetElement = previewContainer.querySelector(`#${CSS.escape(header.id)}`);
           if (targetElement) {
@@ -931,7 +1002,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
         }
       }
     },
-    [markdown, viewMode]
+    [viewMode]
   );
 
   // Keep the outline rail in sync with what's at the top of the viewport.
@@ -957,10 +1028,8 @@ const MarkdownEditor = forwardRef((props, ref) => {
           if (node.getBoundingClientRect().top <= probeY + 4) line = index;
           else break;
         }
-        // Read mode has no document lines to point at, so translate the
-        // heading's ordinal back into its source line.
-        const headings = parseHeadings(markdownRef.current);
-        setOutlineLine(headings[line - 1]?.line ?? 1);
+        // Use memoized headings instead of re-parsing the whole document on every scroll frame.
+        setOutlineLine(cachedHeadingsRef.current[line - 1]?.line ?? 1);
         return;
       }
 
@@ -1218,7 +1287,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
             {showProperties && (
               <Suspense fallback={null}>
                 <NotePropertiesPanel
-                  markdown={markdown}
+                  markdown={debouncedMarkdown}
                   onApply={handlePropertiesApply}
                   onClose={() => setShowProperties(false)}
                 />
@@ -1321,6 +1390,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
                   onChange={handleMarkdownChange}
                   onVimModeChange={handleVimModeChange}
                   onSelectionChange={setSelection}
+                  onNavigateWikiLink={navigateWikiLink}
                   placeholder="Write markdown, select text to format, or press / for blocks…"
                   className={focusMode ? "w-full h-full" : "w-full"}
                   autoHeight={!focusMode}
@@ -1335,6 +1405,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
                   getTags={getAllTags}
                   saveImage={handleSaveImage}
                   onImageError={handleImageError}
+                  textDirection={effectiveTextDirection}
                   ariaLabel={`Markdown editor${currentNote?.name ? ` for ${currentNote.name}` : ""}`}
                 />
               </EditorScrollFade>
@@ -1360,7 +1431,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
                 >
                   <div
                     className="markdown-preview"
-                    dir="auto"
+                    dir={effectiveTextDirection}
                     dangerouslySetInnerHTML={previewHtml}
                   />
                 </div>
@@ -1412,6 +1483,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
                 <>
                   <button
                     onClick={() => selectNote(null)}
+                    dir="auto"
                     className="-mx-1.5 shrink-0 truncate rounded-control px-1.5 py-1 transition-colors hover:bg-item-hover hover:text-text-primary max-w-[10rem]"
                     title="Workspace home"
                   >
@@ -1420,13 +1492,17 @@ const MarkdownEditor = forwardRef((props, ref) => {
                   {noteFolders.map((folder, index) => (
                     <span key={`${index}-${folder}`} className="flex min-w-0 items-center gap-1">
                       <span aria-hidden="true">/</span>
-                      <span className="truncate max-w-[8rem]">{folder}</span>
+                      <span dir="auto" className="truncate max-w-[8rem]">
+                        {folder}
+                      </span>
                     </span>
                   ))}
                   <span aria-hidden="true">/</span>
                 </>
               )}
-              <span className="truncate font-medium text-text-secondary">{currentNote.name}</span>
+              <span dir="auto" className="truncate font-medium text-text-secondary">
+                {currentNote.name}
+              </span>
               {/* In auto mode saving is not the user's problem, so the only
                   thing worth saying is the moment it lands — and only for a
                   note that has no file yet is there anything to warn about. In

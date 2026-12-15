@@ -19,17 +19,34 @@ export { DEFAULT_ATTACHMENT_FOLDER };
 const GENERIC_NAMES = new Set(["image.png", "image.jpeg", "image.jpg", "image", "blob"]);
 
 /**
- * Where a new attachment goes: the configured folder under the workspace root,
- * or — for a note opened on its own, outside any workspace — beside the note.
+ * Where a new attachment goes:
+ * - Obsidian `./` or `.` -> same folder as the current note
+ * - Obsidian `./subfolder` -> subfolder under the current note's folder
+ * - Vault-relative path like `attachments` -> under workspace root
+ * - Empty -> workspace root (or note's folder if outside a workspace)
  *
  * @returns {string|null} null when there is nowhere to write (an unsaved note)
  */
 export const resolveAttachmentFolder = ({ notePath, vaultRoot, attachmentFolder }) => {
-  const folder = (attachmentFolder ?? DEFAULT_ATTACHMENT_FOLDER)
-    .trim()
-    .replace(/^[./\\]+/, "")
-    .replace(/[/\\]+$/, "");
-  const base = vaultRoot || (notePath ? dirNameOf(notePath) : null);
+  const raw = (attachmentFolder ?? DEFAULT_ATTACHMENT_FOLDER).trim();
+  const noteDir = notePath ? dirNameOf(notePath) : null;
+
+  // Obsidian note-relative semantics: `./` (same folder) or `./assets` (subfolder under note)
+  if (raw === "." || raw === "./" || raw === ".\\") {
+    return noteDir || vaultRoot || null;
+  }
+  if (raw.startsWith("./") || raw.startsWith(".\\")) {
+    const sub = raw
+      .slice(2)
+      .replace(/^[/\\]+/, "")
+      .replace(/[/\\]+$/, "");
+    const base = noteDir || vaultRoot;
+    if (!base) return null;
+    return sub ? joinPath(base, sub) : base;
+  }
+
+  const folder = raw.replace(/^[/\\]+/, "").replace(/[/\\]+$/, "");
+  const base = vaultRoot || noteDir;
   if (!base) return null;
   return folder ? joinPath(base, folder) : base;
 };
@@ -57,7 +74,13 @@ const nameFor = (file) => {
  * @param {{file: File, notePath: string|null, vaultRoot: string|null, attachmentFolder?: string}} params
  * @returns {Promise<{path: string, markdown: string}>}
  */
-export const saveImageAttachment = async ({ file, notePath, vaultRoot, attachmentFolder }) => {
+export const saveImageAttachment = async ({
+  file,
+  notePath,
+  vaultRoot,
+  attachmentFolder,
+  imageLinkStyle = "markdown",
+}) => {
   const folder = resolveAttachmentFolder({ notePath, vaultRoot, attachmentFolder });
   if (!folder) {
     throw new Error("Save this note to a folder before adding images to it.");
@@ -72,7 +95,10 @@ export const saveImageAttachment = async ({ file, notePath, vaultRoot, attachmen
   // as a failed paste.
   addIndexedAttachment(savedPath);
 
-  return { path: savedPath, markdown: buildImageMarkdown(savedPath, notePath, alt) };
+  return {
+    path: savedPath,
+    markdown: buildImageMarkdown(savedPath, notePath, alt, { style: imageLinkStyle }),
+  };
 };
 
 /** The image files among a set of dropped paths. */
@@ -89,7 +115,13 @@ export const imagePathsIn = (paths = []) => paths.filter((path) => isImagePath(p
  * @param {{paths: string[], notePath: string|null, vaultRoot: string|null, attachmentFolder?: string}} params
  * @returns {Promise<{paths: string[], markdown: string[]}>}
  */
-export const copyDroppedImages = async ({ paths, notePath, vaultRoot, attachmentFolder }) => {
+export const copyDroppedImages = async ({
+  paths,
+  notePath,
+  vaultRoot,
+  attachmentFolder,
+  imageLinkStyle = "markdown",
+}) => {
   const images = imagePathsIn(paths);
   if (images.length === 0) return { paths: [], markdown: [] };
 
@@ -108,7 +140,9 @@ export const copyDroppedImages = async ({ paths, notePath, vaultRoot, attachment
   return {
     paths: copied,
     markdown: copied.map((path) =>
-      buildImageMarkdown(path, notePath, baseNameOf(path).replace(/\.[^.]+$/, ""))
+      buildImageMarkdown(path, notePath, baseNameOf(path).replace(/\.[^.]+$/, ""), {
+        style: imageLinkStyle,
+      })
     ),
   };
 };

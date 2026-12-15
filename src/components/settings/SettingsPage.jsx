@@ -273,6 +273,23 @@ function WorkspaceSectionContent() {
           label="Use workspace-specific settings profile"
         />
       </div>
+
+      <div className="flex items-center justify-between gap-4 border-t border-border pt-4">
+        <div>
+          <p className="text-[13.5px] font-semibold text-text-primary">Move from Obsidian</p>
+          <p className="mt-0.5 text-[12.5px] leading-relaxed text-text-muted">
+            Open an existing Obsidian vault in-place (non-destructively) or copy it cleanly into
+            Marky, importing attachment folders, daily notes, and bookmarks.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => useUIStore.getState().openObsidianImportModal(null)}
+          className="btn shrink-0"
+        >
+          Import vault…
+        </button>
+      </div>
     </div>
   );
 }

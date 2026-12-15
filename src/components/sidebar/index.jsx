@@ -18,6 +18,7 @@ import useSettingsStore, {
 import useUIStore from "../../store/uiStore";
 import { checkForAppUpdate, installAppUpdate, restartApp } from "../../utils/appUpdater";
 import { openEmptyWindow, openVaultInNewWindow } from "../../utils/vaultWindows";
+import { normalizePersianText } from "../../utils/bidi";
 
 import {
   openMarkdownFile,
@@ -201,80 +202,102 @@ const Sidebar = forwardRef(
       [themeId]
     );
     const lastSavedLabel = useMemo(() => {
-      const timestamps = items
-        .filter((item) => item.type === "note" && (item.updatedAt || item.createdAt))
-        .map((item) => new Date(item.updatedAt || item.createdAt).getTime());
-      if (timestamps.length === 0) return "";
-      const ageMs = Date.now() - Math.max(...timestamps);
+      // Loop instead of Math.max(...timestamps) to avoid call-stack overflow on huge vaults.
+      let maxTs = -Infinity;
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (item.type !== "note") continue;
+        const raw = item.updatedAt || item.createdAt;
+        if (!raw) continue;
+        const ts = new Date(raw).getTime();
+        if (ts > maxTs) maxTs = ts;
+      }
+      if (maxTs === -Infinity) return "";
+      const ageMs = Date.now() - maxTs;
       if (ageMs < 90 * 1000) return "just now";
       if (ageMs < 60 * 60 * 1000) return `${Math.round(ageMs / 60000)}m ago`;
       if (ageMs < 24 * 60 * 60 * 1000) return `${Math.round(ageMs / 3600000)}h ago`;
       return `${Math.round(ageMs / 86400000)}d ago`;
     }, [items]);
 
-    // Search filtering function
-    const filterItemsBySearch = useCallback((items, query) => {
-      if (!query.trim()) return items;
+    // O(1) lookup map so ancestor traversal is O(depth) instead of O(N^2)
+    const itemsByIdMap = useMemo(() => {
+      const map = new Map();
+      for (let i = 0; i < items.length; i++) {
+        map.set(items[i].id, items[i]);
+      }
+      return map;
+    }, [items]);
 
-      const searchLower = query.toLowerCase();
-      const matchedIds = new Set();
+    // Search filtering function (O(N), Persian-normalized, matches names, aliases & content)
+    const filterItemsBySearch = useCallback(
+      (sourceItems, query) => {
+        if (!query.trim()) return sourceItems;
 
-      // Find all matching notes and folders
-      items.forEach((item) => {
-        const nameMatch = item.name.toLowerCase().includes(searchLower);
-        const contentMatch =
-          item.type === "note" && item.content && item.content.toLowerCase().includes(searchLower);
+        const searchLower = normalizePersianText(query).toLowerCase();
+        const matchedIds = new Set();
 
-        if (nameMatch || contentMatch) {
-          matchedIds.add(item.id);
+        for (let i = 0; i < sourceItems.length; i++) {
+          const item = sourceItems[i];
+          const nameMatch = normalizePersianText(item.name || "")
+            .toLowerCase()
+            .includes(searchLower);
+          const aliasMatch =
+            !nameMatch &&
+            Array.isArray(item.properties?.aliases) &&
+            item.properties.aliases.some((a) =>
+              normalizePersianText(a).toLowerCase().includes(searchLower)
+            );
+          const contentMatch =
+            !nameMatch &&
+            !aliasMatch &&
+            item.type === "note" &&
+            typeof item.content === "string" &&
+            normalizePersianText(item.content).toLowerCase().includes(searchLower);
 
-          // Add all ancestors to show the path
-          let current = item;
-          while (current.parentId) {
-            matchedIds.add(current.parentId);
-            current = items.find((i) => i.id === current.parentId);
-            if (!current) break;
+          if (nameMatch || aliasMatch || contentMatch) {
+            matchedIds.add(item.id);
+            let parentId = item.parentId;
+            while (parentId && !matchedIds.has(parentId)) {
+              matchedIds.add(parentId);
+              parentId = itemsByIdMap.get(parentId)?.parentId;
+            }
           }
         }
-      });
 
-      return items.filter((item) => matchedIds.has(item.id));
-    }, []);
+        return sourceItems.filter((item) => matchedIds.has(item.id));
+      },
+      [itemsByIdMap]
+    );
 
-    // Apply combined filters: search + tags
+    // Apply combined filters: search + tags (uses cached `item.tags` & O(1) map)
     const filteredItems = useMemo(() => {
       let result = items;
 
-      // Apply tag filtering first
       if (selectedTags.length > 0) {
         const tagFilteredNotes = new Set();
-        items.forEach((item) => {
-          if (item.type === "note" && item.content) {
-            const noteTags =
-              item.content
-                .match(/(?:^|[\s])#([a-zA-Z0-9_-]+)/g)
-                ?.map((t) => t.trim().substring(1).toLowerCase()) || [];
-            if (selectedTags.every((tag) => noteTags.includes(tag))) {
-              tagFilteredNotes.add(item.id);
-              let current = item;
-              while (current.parentId) {
-                tagFilteredNotes.add(current.parentId);
-                current = items.find((i) => i.id === current.parentId);
-                if (!current) break;
-              }
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          if (item.type !== "note") continue;
+          const noteTags = Array.isArray(item.tags) ? item.tags : [];
+          if (selectedTags.every((tag) => noteTags.includes(tag))) {
+            tagFilteredNotes.add(item.id);
+            let parentId = item.parentId;
+            while (parentId && !tagFilteredNotes.has(parentId)) {
+              tagFilteredNotes.add(parentId);
+              parentId = itemsByIdMap.get(parentId)?.parentId;
             }
           }
-        });
+        }
         result = items.filter((item) => tagFilteredNotes.has(item.id));
       }
 
-      // Then apply search filtering
       if (searchQuery) {
         result = filterItemsBySearch(result, searchQuery);
       }
 
       return result;
-    }, [items, selectedTags, searchQuery, filterItemsBySearch]);
+    }, [items, itemsByIdMap, selectedTags, searchQuery, filterItemsBySearch]);
 
     const isTreeFiltered = searchQuery || selectedTags.length > 0;
     const treeSourceItems = useMemo(
@@ -1512,7 +1535,7 @@ const Sidebar = forwardRef(
               {(workspaceName || "Marky").trim().charAt(0).toUpperCase()}
             </span>
             <span className="flex-1 min-w-0 flex flex-col text-start">
-              <span className="text-[14px] font-[650] leading-tight tracking-[-0.01em] truncate">
+              <span dir="auto" className="text-[14px] font-[650] leading-tight truncate">
                 {workspaceName || "Marky"}
               </span>
               {displayWorkspacePath && (
@@ -1789,7 +1812,9 @@ const Sidebar = forwardRef(
                         aria-current={note.id === currentNoteId ? "page" : undefined}
                         className={`side-row ${note.id === currentNoteId ? "is-active" : ""}`}
                       >
-                        <span className="truncate">{note.name}</span>
+                        <span className="truncate" dir="auto">
+                          {note.name}
+                        </span>
                       </button>
                     ))}
                   </div>

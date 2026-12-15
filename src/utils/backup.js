@@ -316,37 +316,46 @@ export async function importTemplatesFromJson() {
  * @param {string} markdownContent
  * @param {Function} markedParser  The `marked` function
  */
+const escapeHtmlAttr = (value = "") =>
+  String(value).replace(
+    /[&<>"']/g,
+    (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]
+  );
+
 function buildNoteHTML(noteName, markdownContent, markedParser) {
   const htmlContent = markedParser(markdownContent || "");
   return `<!DOCTYPE html>
-<html lang="en">
+<html lang="en" dir="auto">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${noteName}</title>
+  <title>${escapeHtmlAttr(noteName)}</title>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Helvetica', 'Arial', sans-serif; line-height: 1.6; color: #1e1e1e; max-width: 800px; margin: 0 auto; padding: 40px 20px; background: #ffffff; }
-    h1, h2, h3, h4, h5, h6 { margin-top: 24px; margin-bottom: 16px; font-weight: 600; line-height: 1.25; color: #1a1a1a; }
+    body { font-family: 'Vazirmatn', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Geeza Pro', 'Tahoma', 'Roboto', 'Helvetica', 'Arial', sans-serif; line-height: 1.7; color: #1e1e1e; max-width: 800px; margin: 0 auto; padding: 40px 20px; background: #ffffff; }
+    :dir(rtl) { letter-spacing: 0; }
+    bdi { unicode-bidi: isolate; }
+    h1, h2, h3, h4, h5, h6 { margin-top: 24px; margin-bottom: 16px; font-weight: 600; line-height: 1.35; color: #1a1a1a; }
     h1 { font-size: 2em; border-bottom: 1px solid #eaecef; padding-bottom: 0.3em; }
     h2 { font-size: 1.5em; border-bottom: 1px solid #eaecef; padding-bottom: 0.3em; }
     h3 { font-size: 1.25em; } h4 { font-size: 1em; }
     p { margin-bottom: 16px; }
     a { color: #0969da; text-decoration: none; }
     a:hover { text-decoration: underline; }
-    code { background-color: rgba(175,184,193,0.2); padding: 0.2em 0.4em; border-radius: 6px; font-size: 85%; font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; }
-    pre { background-color: #f6f8fa; border-radius: 6px; padding: 16px; overflow: auto; margin-bottom: 16px; }
+    code { direction: ltr; unicode-bidi: isolate; background-color: rgba(175,184,193,0.2); padding: 0.2em 0.4em; border-radius: 6px; font-size: 85%; font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; }
+    pre { direction: ltr; text-align: left; background-color: #f6f8fa; border-radius: 6px; padding: 16px; overflow: auto; margin-bottom: 16px; }
     pre code { background-color: transparent; padding: 0; font-size: 100%; }
-    blockquote { border-left: 4px solid #d0d7de; padding-left: 16px; color: #656d76; margin-bottom: 16px; }
-    ul, ol { margin-bottom: 16px; padding-left: 2em; } li { margin-bottom: 4px; }
+    blockquote { border-inline-start: 4px solid #d0d7de; padding-inline-start: 16px; color: #656d76; margin-bottom: 16px; }
+    ul, ol { margin-bottom: 16px; padding-inline-start: 2em; } li { margin-bottom: 4px; }
     table { border-collapse: collapse; width: 100%; margin-bottom: 16px; }
-    table th, table td { border: 1px solid #d0d7de; padding: 6px 13px; }
+    table th, table td { border: 1px solid #d0d7de; padding: 6px 13px; text-align: start; }
     table th { background-color: #f6f8fa; font-weight: 600; }
     hr { height: 0.25em; padding: 0; margin: 24px 0; background-color: #d0d7de; border: 0; }
     img { max-width: 100%; height: auto; }
+    input[type="checkbox"] { margin-inline-end: 0.5em; }
   </style>
 </head>
-<body>
+<body dir="auto">
   ${htmlContent}
 </body>
 </html>`;

@@ -299,8 +299,8 @@ export const resolveMediaSrc = (src, ctx = context) => {
 };
 
 /**
- * The display size an Obsidian embed asks for: `![[a.png|300]]` or
- * `![[a.png|300x200]]`.
+ * The display size an Obsidian embed asks for: `![[a.png|300]]`,
+ * `![[a.png|300x200]]`, or `![[a.png|Alt caption|300]]`.
  *
  * @returns {{width: string, height: string}|null}
  */
@@ -313,13 +313,44 @@ export const parseEmbedSize = (target) => {
   return { width: match[1], height: match[2] || "" };
 };
 
-/** The path part of an embed target, with any `|size` suffix removed. */
+/** Optional caption/alt text from `![[a.png|My caption]]` or `![[a.png|My caption|300]]`. */
+export const parseEmbedCaption = (target) => {
+  const parts = (target || "").split("|").map((p) => p.trim());
+  if (parts.length < 2) return "";
+  const rest = parts.slice(1);
+  if (/^\d+(?:x\d+)?$/.test(rest[rest.length - 1])) {
+    rest.pop();
+  }
+  return rest.join(" | ").trim();
+};
+
+/** The path part of an embed target, with any `|size` suffix removed (keeps non-size aliases). */
 export const stripEmbedSize = (target) => {
   const value = (target || "").trim();
   const pipe = value.lastIndexOf("|");
   if (pipe < 0) return value;
   return /^\d+(x\d+)?$/.test(value.slice(pipe + 1).trim()) ? value.slice(0, pipe).trim() : value;
 };
+
+/** The bare file/note target of an embed, with both `|caption` and `|size` suffixes removed. */
+export const stripEmbedModifiers = (target) => {
+  const value = (target || "").trim();
+  const pipe = value.indexOf("|");
+  return pipe < 0 ? value : value.slice(0, pipe).trim();
+};
+
+const AUDIO_EXTENSIONS = new Set(["mp3", "wav", "ogg", "m4a", "flac", "aac", "opus"]);
+const VIDEO_EXTENSIONS = new Set(["mp4", "webm", "mov", "ogv", "mkv"]);
+
+const extOf = (path = "") => {
+  const clean = stripEmbedSize(path).split("#")[0].split("?")[0];
+  const dot = clean.lastIndexOf(".");
+  return dot > 0 ? clean.slice(dot + 1).toLowerCase() : "";
+};
+
+export const isAudioPath = (path) => AUDIO_EXTENSIONS.has(extOf(path));
+export const isVideoPath = (path) => VIDEO_EXTENSIONS.has(extOf(path));
+export const isPdfPath = (path) => extOf(path) === "pdf";
 
 // ── Naming and linking a saved file ────────────────────────────────────────
 
@@ -405,10 +436,15 @@ export const escapeMarkdownAlt = (value = "") => value.replace(/([[\]\\])/g, "\\
 
 /**
  * The markdown that embeds `targetPath` in the note at `notePath`.
- * One place, so the paste and the drag paths cannot drift apart on escaping.
+ * Supports both portable Markdown links (`![alt](rel/path)`) and Obsidian
+ * wikilink embeds (`![[filename.png]]`).
  */
-export const buildImageMarkdown = (targetPath, notePath, alt = "") =>
-  `![${escapeMarkdownAlt(alt)}](${buildRelativeLink(targetPath, notePath)})`;
+export const buildImageMarkdown = (targetPath, notePath, alt = "", { style = "markdown" } = {}) => {
+  if (style === "wikilink") {
+    return `![[${baseNameOf(targetPath)}]]`;
+  }
+  return `![${escapeMarkdownAlt(alt)}](${buildRelativeLink(targetPath, notePath)})`;
+};
 
 /**
  * The link text to write for a saved attachment: relative to the note when the

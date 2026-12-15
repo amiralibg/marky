@@ -156,6 +156,11 @@ export const markyTheme = EditorView.theme(
     },
     ".cm-rtl-line": {
       textAlign: "right",
+      letterSpacing: "0 !important",
+    },
+    ".cm-ltr-line": {
+      textAlign: "left",
+      direction: "ltr",
     },
     // Runs that go against their line's base direction. The `dir` attribute
     // already triggers isolation via the UA stylesheet; this makes it explicit
@@ -424,7 +429,8 @@ export const markyTheme = EditorView.theme(
       WebkitBackdropFilter: "blur(24px) saturate(1.6)",
       border: "none",
       borderRadius: "14px",
-      padding: "3.75rem 5.5rem 1rem 0.875rem",
+      paddingBlock: "3.75rem 1rem",
+      paddingInline: "0.875rem 5.5rem",
       boxShadow: "var(--pop-shadow)",
     },
     ".cm-search br": {
@@ -444,6 +450,7 @@ export const markyTheme = EditorView.theme(
       fontSize: "13px",
       fontWeight: "400",
       outline: "none",
+      unicodeBidi: "plaintext",
       transition: "border-color 0.14s ease, box-shadow 0.14s ease, background-color 0.14s ease",
     },
     '.cm-search input[name="search"]': {

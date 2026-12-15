@@ -14,6 +14,12 @@ const useUIStore = create((set) => ({
   showWorkspaceModal: false,
   setShowWorkspaceModal: (value) => set({ showWorkspaceModal: value }),
 
+  obsidianImportModal: { isOpen: false, detectedVaultPath: null },
+  openObsidianImportModal: (detectedVaultPath = null) =>
+    set({ obsidianImportModal: { isOpen: true, detectedVaultPath } }),
+  closeObsidianImportModal: () =>
+    set({ obsidianImportModal: { isOpen: false, detectedVaultPath: null } }),
+
   // One-shot requests the App layer listens for, so deeply-nested views
   // (e.g. the workspace dashboard) can open top-level modals.
   templateRequest: null,

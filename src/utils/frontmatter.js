@@ -1,13 +1,18 @@
 const FRONTMATTER_BOUNDARY = "---";
 
-const isBoundary = (line) => line.trim() === FRONTMATTER_BOUNDARY;
+const isOpeningBoundary = (line) => line.trim() === FRONTMATTER_BOUNDARY;
+const isClosingBoundary = (line) => {
+  const t = line.trim();
+  return t === FRONTMATTER_BOUNDARY || t === "...";
+};
 
-const normalizeKey = (key) =>
-  (key || "")
+// Preserve original Unicode/camelCase keys (e.g. `cssClasses`, `عنوان`) while
+// still sanitizing whitespace/control chars for newly written keys.
+const sanitizeKey = (key) =>
+  String(key || "")
     .trim()
-    .toLowerCase()
     .replace(/\s+/g, "-")
-    .replace(/[^a-z0-9_-]/g, "");
+    .replace(/[^\p{L}\p{N}_-]/gu, "");
 
 const escapeQuotedValue = (value) => String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 
@@ -33,13 +38,13 @@ const parseInlineList = (value) => {
   if (!inner) return [];
 
   return inner
-    .split(",")
+    .split(/[,،]/)
     .map((item) => parseScalar(item.trim()))
     .filter(Boolean);
 };
 
 const stringifyScalar = (value) => {
-  const text = String(value || "").trim();
+  const text = String(value ?? "").trim();
   if (!text) return "";
   if (/[:#[\]{},&*!|>'"%@`\n]/.test(text) || /^\s|\s$/.test(text)) {
     return `"${escapeQuotedValue(text)}"`;
@@ -47,26 +52,48 @@ const stringifyScalar = (value) => {
   return text;
 };
 
-const normalizeList = (value) => {
+const normalizeList = (value, { splitSpaces = false } = {}) => {
   if (Array.isArray(value)) {
     return value.map((item) => String(item).trim()).filter(Boolean);
   }
 
   if (typeof value === "string") {
-    return value
-      .split(",")
-      .map((item) => item.trim())
-      .filter(Boolean);
+    const trimmed = value.trim();
+    if (!trimmed) return [];
+    const parts =
+      splitSpaces && !trimmed.includes(",") && !trimmed.includes("،")
+        ? trimmed.split(/\s+/)
+        : trimmed.split(/[,،]/);
+    return parts.map((item) => item.trim()).filter(Boolean);
   }
 
   return [];
 };
 
+/**
+ * Fast O(1)-bailout frontmatter parser.
+ * If the document doesn't open with `---`, avoids splitting the whole document.
+ * Preserves Unicode/Persian keys and original key casing (critical for Obsidian
+ * vaults using `cssClasses`, `dateCreated`, etc.).
+ */
 export const parseFrontmatter = (content = "") => {
-  const normalized = String(content || "").replace(/\r\n/g, "\n");
-  const lines = normalized.split("\n");
+  const text = String(content || "");
+  // O(1) fast path: no frontmatter -> avoid splitting/copying large documents!
+  if (!text.startsWith("---")) {
+    const firstNonSpace = text.search(/\S/);
+    if (firstNonSpace === -1 || !text.startsWith("---", firstNonSpace)) {
+      return {
+        attributes: {},
+        body: text.includes("\r") ? text.replace(/\r\n/g, "\n") : text,
+        hasFrontmatter: false,
+        raw: "",
+      };
+    }
+  }
 
-  if (!isBoundary(lines[0] || "")) {
+  const normalized = text.includes("\r") ? text.replace(/\r\n/g, "\n") : text;
+  const firstNl = normalized.indexOf("\n");
+  if (firstNl === -1 || !isOpeningBoundary(normalized.slice(0, firstNl))) {
     return {
       attributes: {},
       body: normalized,
@@ -75,8 +102,27 @@ export const parseFrontmatter = (content = "") => {
     };
   }
 
-  const endIndex = lines.findIndex((line, index) => index > 0 && isBoundary(line));
-  if (endIndex === -1) {
+  // Scan only lines inside the frontmatter header instead of splitting the entire body.
+  let pos = firstNl + 1;
+  let endStart = -1;
+  let endAfter = -1;
+  const frontmatterLines = [];
+
+  while (pos <= normalized.length) {
+    const nextNl = normalized.indexOf("\n", pos);
+    const lineEnd = nextNl === -1 ? normalized.length : nextNl;
+    const line = normalized.slice(pos, lineEnd);
+    if (isClosingBoundary(line)) {
+      endStart = pos;
+      endAfter = nextNl === -1 ? normalized.length : nextNl + 1;
+      break;
+    }
+    frontmatterLines.push(line);
+    if (nextNl === -1) break;
+    pos = nextNl + 1;
+  }
+
+  if (endStart === -1) {
     return {
       attributes: {},
       body: normalized,
@@ -85,34 +131,43 @@ export const parseFrontmatter = (content = "") => {
     };
   }
 
-  const frontmatterLines = lines.slice(1, endIndex);
   const attributes = {};
   let currentKey = null;
 
-  frontmatterLines.forEach((line) => {
+  for (let i = 0; i < frontmatterLines.length; i++) {
+    const line = frontmatterLines[i];
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+
     const listItem = /^\s*-\s+(.+)$/.exec(line);
     if (listItem && currentKey) {
       if (!Array.isArray(attributes[currentKey])) {
         attributes[currentKey] = attributes[currentKey] ? [attributes[currentKey]] : [];
       }
       attributes[currentKey].push(parseScalar(listItem[1]));
-      return;
+      continue;
     }
 
-    const pair = /^([A-Za-z0-9_-][A-Za-z0-9_\s-]*):\s*(.*)$/.exec(line);
-    if (!pair) return;
+    // Preserve nested indented lines as raw block text rather than dropping them
+    if (/^\s+\S/.test(line) && currentKey) {
+      continue;
+    }
 
-    currentKey = normalizeKey(pair[1]);
-    if (!currentKey) return;
+    const pair = /^([\p{L}\p{N}_-][\p{L}\p{N}_\s-]*):\s*(.*)$/u.exec(line);
+    if (!pair) continue;
+
+    const key = sanitizeKey(pair[1]);
+    if (!key) continue;
+    currentKey = key;
 
     const rawValue = pair[2] || "";
     const inlineList = parseInlineList(rawValue);
     attributes[currentKey] = inlineList !== null ? inlineList : parseScalar(rawValue);
-  });
+  }
 
   return {
     attributes,
-    body: lines.slice(endIndex + 1).join("\n"),
+    body: normalized.slice(endAfter),
     hasFrontmatter: true,
     raw: frontmatterLines.join("\n"),
   };
@@ -122,7 +177,7 @@ export const stringifyFrontmatter = (attributes = {}) => {
   const lines = [];
 
   Object.entries(attributes).forEach(([rawKey, value]) => {
-    const key = normalizeKey(rawKey);
+    const key = sanitizeKey(rawKey);
     if (!key) return;
 
     if (Array.isArray(value)) {
@@ -143,6 +198,65 @@ export const stringifyFrontmatter = (attributes = {}) => {
   return lines.join("\n");
 };
 
+const getCaseInsensitiveAttr = (attributes, ...names) => {
+  if (!attributes) return undefined;
+  for (const name of names) {
+    if (attributes[name] !== undefined) return attributes[name];
+  }
+  const lowerSet = new Set(names.map((n) => n.toLowerCase()));
+  for (const [key, val] of Object.entries(attributes)) {
+    if (lowerSet.has(key.toLowerCase())) return val;
+  }
+  return undefined;
+};
+
+/**
+ * Surgically update specific keys in an existing raw frontmatter block while
+ * leaving untouched keys, nested YAML objects, and comments intact!
+ */
+const patchRawFrontmatter = (rawFrontmatter, updates) => {
+  const lines = rawFrontmatter ? rawFrontmatter.split("\n") : [];
+  const updateKeys = new Map();
+  for (const [k, v] of Object.entries(updates)) {
+    updateKeys.set(k.toLowerCase(), { key: k, value: v });
+  }
+
+  const out = [];
+  const handled = new Set();
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const pair = /^([\p{L}\p{N}_-][\p{L}\p{N}_\s-]*):\s*(.*)$/u.exec(line);
+    if (pair) {
+      const sanitized = sanitizeKey(pair[1]);
+      const lower = sanitized.toLowerCase();
+      if (updateKeys.has(lower)) {
+        // Consume any indented continuation lines belonging to this key
+        i++;
+        while (i < lines.length && (/^\s+-\s/.test(lines[i]) || /^\s+\S/.test(lines[i]))) {
+          i++;
+        }
+        const { key, value } = updateKeys.get(lower);
+        handled.add(lower);
+        const serialized = stringifyFrontmatter({ [key]: value });
+        if (serialized) out.push(serialized);
+        continue;
+      }
+    }
+    out.push(line);
+    i++;
+  }
+
+  for (const [lower, { key, value }] of updateKeys.entries()) {
+    if (handled.has(lower)) continue;
+    const serialized = stringifyFrontmatter({ [key]: value });
+    if (serialized) out.push(serialized);
+  }
+
+  return out.join("\n").trim();
+};
+
 export const writeFrontmatter = (content = "", attributes = {}) => {
   const parsed = parseFrontmatter(content);
   const serialized = stringifyFrontmatter(attributes);
@@ -158,28 +272,49 @@ export const writeFrontmatter = (content = "", attributes = {}) => {
 export const getNoteProperties = (content = "") => {
   const parsed = parseFrontmatter(content);
   const attributes = parsed.attributes || {};
+  const aliasesVal = getCaseInsensitiveAttr(attributes, "aliases", "alias");
+  const tagsVal = getCaseInsensitiveAttr(attributes, "tags", "tag");
+  const statusVal = getCaseInsensitiveAttr(attributes, "status");
+  const typeVal = getCaseInsensitiveAttr(attributes, "type");
+  const dirVal = getCaseInsensitiveAttr(attributes, "dir", "direction");
+  const rtlVal = getCaseInsensitiveAttr(attributes, "rtl");
 
   return {
     attributes,
-    aliases: normalizeList(attributes.aliases || attributes.alias),
-    tags: normalizeList(attributes.tags),
-    status: typeof attributes.status === "string" ? attributes.status : "",
-    type: typeof attributes.type === "string" ? attributes.type : "",
+    aliases: normalizeList(aliasesVal),
+    tags: normalizeList(tagsVal, { splitSpaces: true }).map((t) => t.replace(/^#+/, "")),
+    status: typeof statusVal === "string" ? statusVal : "",
+    type: typeof typeVal === "string" ? typeVal : "",
+    dir: typeof dirVal === "string" ? dirVal : "",
+    rtl: typeof rtlVal === "string" ? rtlVal : "",
     hasFrontmatter: parsed.hasFrontmatter,
   };
 };
 
 export const mergeNoteProperties = (content = "", properties = {}) => {
   const parsed = parseFrontmatter(content);
-  const currentAttributes = parsed.attributes || {};
-  const nextAttributes = {
-    ...currentAttributes,
-    aliases: normalizeList(properties.aliases),
-    status: properties.status || "",
-    type: properties.type || "",
-    tags: normalizeList(properties.tags),
-  };
+  const updates = {};
+  if ("aliases" in properties) {
+    updates.aliases = normalizeList(properties.aliases);
+    updates.alias = "";
+  }
+  if ("status" in properties) updates.status = properties.status || "";
+  if ("type" in properties) updates.type = properties.type || "";
+  if ("tags" in properties) updates.tags = normalizeList(properties.tags);
+  if ("dir" in properties) updates.dir = properties.dir || "";
 
+  // Preserve unknown/nested Obsidian YAML fields and comments when frontmatter exists
+  if (parsed.hasFrontmatter) {
+    const patched = patchRawFrontmatter(parsed.raw, updates);
+    const body = parsed.body || "";
+    if (!patched) return body.replace(/^\n+/, "");
+    return `${FRONTMATTER_BOUNDARY}\n${patched}\n${FRONTMATTER_BOUNDARY}\n${body.replace(/^\n*/, "")}`;
+  }
+
+  const nextAttributes = {
+    ...(parsed.attributes || {}),
+    ...updates,
+  };
   delete nextAttributes.alias;
 
   return writeFrontmatter(content, nextAttributes);

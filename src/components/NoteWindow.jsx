@@ -404,7 +404,7 @@ const NoteWindow = ({ filePath }) => {
           setTimeout(() => setHtmlNotice(null), 5000);
         }}
         crumbs={
-          <span className="truncate" title={filePath}>
+          <span className="truncate" title={filePath} dir="auto">
             {fileNameOf(filePath)}
           </span>
         }

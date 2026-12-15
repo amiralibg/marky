@@ -463,24 +463,20 @@ const handleGridKeyDown = (event) => {
 };
 
 const WorkspaceDashboard = () => {
-  const {
-    items,
-    rootFolderPath,
-    createFolder,
-    selectNote,
-    recentNotes,
-    pinnedNotes,
-    scheduledNotes,
-    isLoading,
-  } = useNotesStore();
-  const {
-    addNotification,
-    setShowWorkspaceModal,
-    requestTemplateModal,
-    requestScheduleModal,
-    homeFolderId,
-    setHomeFolderId,
-  } = useUIStore();
+  const items = useNotesStore((s) => s.items);
+  const rootFolderPath = useNotesStore((s) => s.rootFolderPath);
+  const createFolder = useNotesStore((s) => s.createFolder);
+  const selectNote = useNotesStore((s) => s.selectNote);
+  const recentNotes = useNotesStore((s) => s.recentNotes);
+  const pinnedNotes = useNotesStore((s) => s.pinnedNotes);
+  const scheduledNotes = useNotesStore((s) => s.scheduledNotes);
+  const isLoading = useNotesStore((s) => s.isLoading);
+  const addNotification = useUIStore((s) => s.addNotification);
+  const setShowWorkspaceModal = useUIStore((s) => s.setShowWorkspaceModal);
+  const requestTemplateModal = useUIStore((s) => s.requestTemplateModal);
+  const requestScheduleModal = useUIStore((s) => s.requestScheduleModal);
+  const homeFolderId = useUIStore((s) => s.homeFolderId);
+  const setHomeFolderId = useUIStore((s) => s.setHomeFolderId);
   const homeView = useSettingsStore((state) => state.homeView);
   const homeLayout = useSettingsStore((state) => state.homeLayout);
   const setHomeView = useSettingsStore((state) => state.setHomeView);
@@ -523,6 +519,16 @@ const WorkspaceDashboard = () => {
     () => (currentFolderId ? libraryChildren(childrenIndex, currentFolderId) : []),
     [childrenIndex, currentFolderId]
   );
+  const newestByFolder = useMemo(() => {
+    const map = new Map();
+    for (let i = 0; i < libraryItems.length; i++) {
+      const it = libraryItems[i];
+      if (it.type === "folder") {
+        map.set(it.id, newestNoteIn(childrenIndex, it.id));
+      }
+    }
+    return map;
+  }, [libraryItems, childrenIndex]);
 
   useEffect(() => {
     setVisibleCount(PAGE_SIZE);
@@ -788,7 +794,7 @@ const WorkspaceDashboard = () => {
                   folder={item}
                   count={folderMeta(item).count}
                   htmlCount={folderMeta(item).htmlCount}
-                  newest={newestNoteIn(childrenIndex, item.id)}
+                  newest={newestByFolder.get(item.id) ?? null}
                   onOpen={openFolder}
                   vaultRoot={rootFolderPath}
                 />

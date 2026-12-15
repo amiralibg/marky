@@ -52,6 +52,22 @@
   font-family: var(--font-family-body);
   letter-spacing: -0.003em;
   text-underline-offset: 0.16em;
+}
+
+/* Negative or positive letter-spacing breaks cursive joining in Persian/Arabic
+   text under WebKit/WKWebView. Reset it on every RTL element and give Persian
+   headings breathing room for tall ascenders and diacritics. */
+.markdown-preview:dir(rtl),
+.markdown-preview :dir(rtl) {
+  letter-spacing: 0 !important;
+}
+
+.markdown-preview :is(h1, h2, h3, h4, h5, h6):dir(rtl) {
+  line-height: 1.45;
+  letter-spacing: 0 !important;
+}
+
+.markdown-preview {
   /* Cap the measure so long lines stay readable in wide/Read mode. The value
      comes from the Editor Width setting (see `EDITOR_WIDTHS` in
      settingsStore.js), which the editor pane publishes as `--editor-measure` —
@@ -257,6 +273,8 @@
    A soft pill, no outline. A border here made every `like this` read as a
    tiny boxed widget and broke up the line. */
 .markdown-preview code {
+  direction: ltr;
+  unicode-bidi: isolate;
   background: var(--md-surface-strong);
   color: var(--color-text-primary);
   padding: 0.14em 0.38em;
@@ -274,6 +292,8 @@
    One object: the hover tint on the sheet, radius 14, with the language
    sitting in its corner. No border and no internal divider. */
 .markdown-preview .code-block-wrapper {
+  direction: ltr;
+  text-align: left;
   position: relative;
   margin: var(--md-block-space) 0;
   border-radius: var(--md-radius);
@@ -359,6 +379,8 @@
 
 /* Bare <pre> (no wrapper) gets the same surface. */
 .markdown-preview pre {
+  direction: ltr;
+  text-align: left;
   background: var(--md-surface);
   padding: 1em 1.2em;
   border-radius: var(--md-radius);
@@ -680,6 +702,7 @@
 /* ── Mermaid diagrams ────────────────────────────────────────
    Same frame as code blocks so generated blocks read as one family. */
 .markdown-preview .mermaid-wrapper {
+  direction: ltr;
   margin: var(--md-block-space) 0;
   padding: 1.05em;
   background: var(--md-surface);
@@ -700,6 +723,8 @@
 /* ── Math ────────────────────────────────────────────────────
    Display math is a block: centred, and allowed to scroll rather than spill. */
 .markdown-preview .katex {
+  direction: ltr;
+  unicode-bidi: isolate;
   color: var(--color-text-primary);
   /* Inline math sits in a line of prose: only a touch over the body size, or
      it towers over the words around it. */
@@ -707,6 +732,7 @@
 }
 
 .markdown-preview .katex-display {
+  direction: ltr;
   margin: var(--md-block-space) 0;
   padding: 0.6em 0;
   overflow-x: auto;
@@ -918,6 +944,8 @@
    and hairlines are derived from the theme (see the header note), so the same
    styles read correctly in all themes without light/dark forks. */
 .markdown-preview .frontmatter-card {
+  direction: ltr;
+  text-align: left;
   background: var(--md-surface);
   border-radius: var(--md-radius);
   padding: 0.35rem 0 0.45rem;
@@ -1005,4 +1033,205 @@
   font-size: 0.78125rem;
   font-weight: 550;
   line-height: 1.2;
+}
+
+/* ── Obsidian Callouts ─────────────────────────────────────────── */
+.markdown-preview .callout {
+  --callout-color: var(--color-accent);
+  margin: var(--md-block-space) 0;
+  border-radius: var(--md-radius);
+  border-inline-start: 3px solid var(--callout-color);
+  background: color-mix(in srgb, var(--callout-color) 7%, var(--color-bg-editor));
+  padding: 0.75em 1.05em;
+}
+
+.markdown-preview .callout-title {
+  display: flex;
+  align-items: center;
+  gap: 0.5em;
+  font-weight: 600;
+  font-size: 0.94em;
+  color: var(--callout-color);
+  list-style: none;
+  cursor: default;
+}
+
+.markdown-preview details.callout > summary.callout-title {
+  cursor: pointer;
+  user-select: none;
+}
+
+.markdown-preview details.callout > summary.callout-title::-webkit-details-marker {
+  display: none;
+}
+
+.markdown-preview .callout-icon {
+  flex-shrink: 0;
+}
+
+.markdown-preview .callout-fold-icon {
+  margin-inline-start: auto;
+  flex-shrink: 0;
+  opacity: 0.7;
+  transition: transform 140ms ease;
+}
+
+.markdown-preview details.callout:not([open]) .callout-fold-icon {
+  transform: rotate(-90deg);
+}
+
+.markdown-preview details.callout:not([open]):dir(rtl) .callout-fold-icon {
+  transform: rotate(90deg);
+}
+
+.markdown-preview .callout-content {
+  margin-top: 0.45em;
+  color: var(--color-text-primary);
+}
+
+.markdown-preview .callout-content > :first-child {
+  margin-top: 0;
+}
+
+.markdown-preview .callout-content > :last-child {
+  margin-bottom: 0;
+}
+
+.markdown-preview .callout-info,
+.markdown-preview .callout-todo,
+.markdown-preview .callout-abstract {
+  --callout-color: #2563eb;
+}
+
+.markdown-preview .callout-tip,
+.markdown-preview .callout-success {
+  --callout-color: #16a34a;
+}
+
+.markdown-preview .callout-warning,
+.markdown-preview .callout-question {
+  --callout-color: #d97706;
+}
+
+.markdown-preview .callout-danger,
+.markdown-preview .callout-failure,
+.markdown-preview .callout-bug {
+  --callout-color: #dc2626;
+}
+
+.markdown-preview .callout-example {
+  --callout-color: #7c3aed;
+}
+
+.markdown-preview .callout-quote {
+  --callout-color: var(--color-text-muted);
+}
+
+/* ── Inline #tags ──────────────────────────────────────────────── */
+.markdown-preview a.md-tag {
+  display: inline-block;
+  padding: 0.04em 0.45em;
+  border-radius: 999px;
+  background: var(--color-accent-dim, rgba(109, 92, 224, 0.12));
+  color: var(--color-accent);
+  font-size: 0.86em;
+  font-weight: 500;
+  text-decoration: none;
+  unicode-bidi: isolate;
+}
+
+.markdown-preview a.md-tag:hover {
+  background: color-mix(in srgb, var(--color-accent) 22%, transparent);
+  text-decoration: none;
+}
+
+/* ── Custom Obsidian task statuses (- [-], - [/], - [>], - [!], - [?]) ── */
+.markdown-preview input[type="checkbox"].md-task-custom {
+  position: relative;
+}
+
+.markdown-preview input[type="checkbox"].md-task-custom[data-task-status="-"] {
+  background: var(--md-surface-strong);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 17 17'%3E%3Cpath d='M4.5 8.5h8' fill='none' stroke='%23888' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E");
+}
+
+.markdown-preview li.md-task-item-custom[data-task-status="-"] {
+  color: var(--color-text-muted);
+  text-decoration: line-through;
+}
+
+.markdown-preview input[type="checkbox"].md-task-custom[data-task-status="/"] {
+  background: color-mix(in srgb, var(--color-accent) 20%, transparent);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 17 17'%3E%3Cpath d='M4.5 12.5l8-8' fill='none' stroke='%236d5ce0' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E");
+}
+
+.markdown-preview input[type="checkbox"].md-task-custom[data-task-status=">"] {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 17 17'%3E%3Cpath d='M5 8.5h7M9.5 5.5l3 3-3 3' fill='none' stroke='%232563eb' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+
+.markdown-preview input[type="checkbox"].md-task-custom[data-task-status="!"] {
+  box-shadow: inset 0 0 0 1.5px #d97706;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 17 17'%3E%3Cpath d='M8.5 4.5v5M8.5 12.2v.3' fill='none' stroke='%23d97706' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E");
+}
+
+.markdown-preview input[type="checkbox"].md-task-custom[data-task-status="?"] {
+  box-shadow: inset 0 0 0 1.5px #7c3aed;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 17 17'%3E%3Cpath d='M6.5 6.5a2 2 0 1 1 2.7 1.85c-.7.35-.7.95-.7 1.4M8.5 12.5v.2' fill='none' stroke='%237c3aed' stroke-width='1.8' stroke-linecap='round'/%3E%3C/svg%3E");
+}
+
+/* ── Transclusions & Media Embeds ─────────────────────────────── */
+.markdown-preview .md-transclusion {
+  margin: var(--md-block-space) 0;
+  padding: 0.75em 1.05em;
+  border-radius: var(--md-radius);
+  border-inline-start: 2px solid var(--md-accent-soft);
+  background: var(--md-surface);
+}
+
+.markdown-preview .md-transclusion-header {
+  font-size: 0.8em;
+  font-weight: 600;
+  margin-bottom: 0.5em;
+  color: var(--color-text-muted);
+}
+
+.markdown-preview .md-media-embed {
+  margin: var(--md-block-space) 0;
+}
+
+.markdown-preview .md-audio {
+  width: 100%;
+  max-width: 28rem;
+}
+
+.markdown-preview .md-video {
+  display: block;
+  max-width: 100%;
+  border-radius: var(--md-radius);
+  margin: 0 auto;
+}
+
+.markdown-preview .md-pdf-embed {
+  margin: var(--md-block-space) 0;
+  border: 1px solid var(--md-line-soft);
+  border-radius: var(--md-radius);
+  overflow: hidden;
+  background: var(--md-surface);
+}
+
+.markdown-preview .md-pdf-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 0.45em 0.9em;
+  font-size: 0.82em;
+  color: var(--color-text-secondary);
+  border-bottom: 1px solid var(--md-line-soft);
+}
+
+.markdown-preview .md-pdf-frame {
+  width: 100%;
+  height: 30rem;
+  border: none;
+  display: block;
 }

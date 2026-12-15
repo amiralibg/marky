@@ -10,19 +10,17 @@ import { countHtmlWords, extractHtmlText } from "./htmlText";
 import { notePreview } from "./notePreview";
 import { countWords } from "./workspaceStats";
 
-// Extraction is a few regex passes over the whole file; cache it per version
-// of each document so typing in one does not re-scan the vault.
-const CACHE_LIMIT = 2000;
+// Keyed by document id (overwriting old versions in place) so editing a single
+// HTML document never leaks thousands of old full-body copies into the cache.
+const CACHE_LIMIT = 500;
 const cache = new Map();
-
-const keyOf = (item) =>
-  `${item.id}\u0000${item.updatedAt || ""}\u0000${item.content?.length ?? -1}`;
+const wordCountCache = new Map();
 
 export const documentText = (item) => {
   if (!item) return "";
   const content = item.content || "";
   if (!isHtmlDocument(item)) return content;
-  const key = keyOf(item);
+  const key = item.id ?? content;
   const hit = cache.get(key);
   if (hit !== undefined && hit.content === content) return hit.text;
   const text = extractHtmlText(content);
@@ -31,9 +29,23 @@ export const documentText = (item) => {
   return text;
 };
 
-/** Word count, counted the way each kind's status bar counts. */
-export const documentWordCount = (item) =>
-  isHtmlDocument(item) ? countHtmlWords(item?.content || "") : countWords(item?.content || "");
+/** Word count, cached per document content reference to avoid re-scanning unchanged vaults. */
+export const documentWordCount = (item) => {
+  if (!item) return 0;
+  const content = item.content || "";
+  if (!content) return 0;
+  const key = item.id;
+  if (key !== undefined) {
+    const hit = wordCountCache.get(key);
+    if (hit && hit.content === content) return hit.count;
+  }
+  const count = isHtmlDocument(item) ? countHtmlWords(content) : countWords(content);
+  if (key !== undefined) {
+    wordCountCache.set(key, { content, count });
+    if (wordCountCache.size > 4000) wordCountCache.delete(wordCountCache.keys().next().value);
+  }
+  return count;
+};
 
 /** A short plain-text excerpt for previews and tooltips. */
 export const documentExcerpt = (item, limit = 180) => {

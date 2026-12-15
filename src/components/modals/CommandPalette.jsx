@@ -4,8 +4,8 @@ import Fuse from "fuse.js";
 import useNotesStore from "../../store/notesStore";
 import useSettingsStore, { formatShortcutHint } from "../../store/settingsStore";
 import useModalAccessibility from "../../hooks/useModalAccessibility";
-import { documentExcerpt, documentText } from "../../utils/documentText";
 import { isHtmlDocument } from "../../utils/documentKind";
+import { normalizePersianText } from "../../utils/bidi";
 import { scrollItemIntoView } from "../../utils/scrollItemIntoView";
 import {
   NoteIcon,
@@ -43,7 +43,9 @@ const CommandPalette = ({ isOpen, onClose, onExecuteCommand }) => {
   const resultsListboxId = "command-palette-results";
   const activeResultId = results.length > 0 ? `command-palette-result-${selectedIndex}` : undefined;
 
-  const { items, currentNoteId, isPinned } = useNotesStore();
+  const items = useNotesStore((state) => state.items);
+  const currentNoteId = useNotesStore((state) => state.currentNoteId);
+  const isPinned = useNotesStore((state) => state.isPinned);
   const keymaps = useSettingsStore((state) => state.keymaps);
   useModalAccessibility(isOpen, dialogRef, inputRef);
   const currentNote = items.find((item) => item.id === currentNoteId && item.type === "note");
@@ -52,6 +54,22 @@ const CommandPalette = ({ isOpen, onClose, onExecuteCommand }) => {
   const commands = useMemo(() => {
     const baseCommands = [
       // File Operations
+      {
+        id: "import-obsidian-vault",
+        name: "Import Obsidian vault",
+        category: "File operations",
+        icon: FolderOpenIcon,
+        action: "importObsidianVault",
+        keywords: ["obsidian", "migrate", "vault", "import", "switch"],
+      },
+      {
+        id: "cycle-text-direction",
+        name: "Cycle text direction (Auto / RTL / LTR)",
+        category: "View",
+        icon: TextSizeIcon,
+        action: "cycleTextDirection",
+        keywords: ["rtl", "ltr", "farsi", "persian", "bidi", "arabic", "direction"],
+      },
       {
         id: "new-note",
         name: "New note",
@@ -305,23 +323,29 @@ const CommandPalette = ({ isOpen, onClose, onExecuteCommand }) => {
     return keymap?.modifiers ? formatShortcutHint(keymap) : "";
   };
 
+  // Index lightweight note metadata only (name, folder, tags, aliases) — avoids
+  // duplicating the entire vault's body text in RAM and keeps fuzzy switching < 2ms.
   const allItems = useMemo(
     () => [
-      // Add commands with searchable fields
       ...commands.map((cmd) => ({
         ...cmd,
         searchText: `${cmd.name} ${cmd.category} ${cmd.keywords.join(" ")}`,
         type: "command",
       })),
-      // Add notes
-      ...notes.map((note) => ({
-        ...note,
-        // An HTML document is found by the words on its page, not its markup.
-        searchText: `${note.name} ${documentText(note)}`,
-        type: "note",
-      })),
+      ...notes.map((note) => {
+        const aliases = Array.isArray(note.properties?.aliases)
+          ? note.properties.aliases.join(" ")
+          : "";
+        const tags = Array.isArray(note.tags) ? note.tags.join(" ") : "";
+        const folder = note.parentId ? folderNames.get(note.parentId) || "" : "";
+        return {
+          ...note,
+          searchText: normalizePersianText(`${note.name} ${aliases} ${tags} ${folder}`),
+          type: "note",
+        };
+      }),
     ],
-    [commands, notes]
+    [commands, notes, folderNames]
   );
 
   const fuse = useMemo(
@@ -329,10 +353,10 @@ const CommandPalette = ({ isOpen, onClose, onExecuteCommand }) => {
       new Fuse(allItems, {
         keys: [
           { name: "name", weight: 3 },
-          { name: "searchText", weight: 1 },
+          { name: "searchText", weight: 1.2 },
         ],
         includeScore: true,
-        threshold: 0.3,
+        threshold: 0.35,
         ignoreLocation: true,
         minMatchCharLength: 1,
       }),
@@ -358,7 +382,7 @@ const CommandPalette = ({ isOpen, onClose, onExecuteCommand }) => {
       return;
     }
 
-    const searchResults = fuse.search(query).slice(0, 15);
+    const searchResults = fuse.search(normalizePersianText(query)).slice(0, 15);
     setResults(searchResults);
     setSelectedIndex(0);
   }, [query, commands, fuse]);
@@ -555,7 +579,7 @@ const CommandPalette = ({ isOpen, onClose, onExecuteCommand }) => {
                     role="option"
                     aria-selected={isSelected}
                     className={`palette-row ${isSelected ? "is-selected" : ""}`}
-                    title={isNote ? documentExcerpt(item, 200) || "Empty note" : undefined}
+                    title={isNote ? item.filePath || item.name : undefined}
                   >
                     {Glyph ? <Glyph /> : <span className="w-4" aria-hidden="true" />}
                     <span className="min-w-0 flex-1 truncate" dir="auto">

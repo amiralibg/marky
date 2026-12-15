@@ -60,4 +60,29 @@ describe("frontmatter utilities", () => {
     expect(next).toContain("tags:\n  - work\n  - planning");
     expect(parseFrontmatter(next).body).toBe("# Body");
   });
+
+  it("preserves Obsidian camelCase keys, Persian keys, and comments when merging properties", () => {
+    const content = [
+      "---",
+      "# obsidian metadata",
+      "cssClasses: wide-page",
+      "عنوان: یادداشت تست",
+      "tags: #پروژه work/v2",
+      "dir: rtl",
+      "---",
+      "متن فارسی",
+    ].join("\n");
+
+    const props = getNoteProperties(content);
+    expect(props.attributes.cssClasses).toBe("wide-page");
+    expect(props.attributes["عنوان"]).toBe("یادداشت تست");
+    expect(props.tags).toEqual(["پروژه", "work/v2"]);
+    expect(props.dir).toBe("rtl");
+
+    const merged = mergeNoteProperties(content, { status: "active" });
+    expect(merged).toContain("# obsidian metadata");
+    expect(merged).toContain("cssClasses: wide-page");
+    expect(merged).toContain("عنوان: یادداشت تست");
+    expect(merged).toContain("status: active");
+  });
 });

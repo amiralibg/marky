@@ -18,21 +18,28 @@ export const notePreview = (markdown, limit = 180) => {
   let text = parseFrontmatter(markdown).body;
 
   text = text
+    // Obsidian comments %%...%%
+    .replace(/%%[\s\S]*?%%/g, " ")
     // Fenced code and its contents.
     .replace(/^[ \t]*(`{3,}|~{3,})[\s\S]*?^[ \t]*\1[ \t]*$/gm, " ")
     // An unterminated fence at the end of the note.
     .replace(/^[ \t]*(`{3,}|~{3,})[\s\S]*$/m, " ")
-    // Images first, so their alt text doesn't survive as link text below.
+    // Images & media embeds first, so their alt text doesn't survive as link text below.
     .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
+    .replace(/!\[\[[^\]]*\]\]/g, " ")
     // Links and wikilinks keep their visible label.
     .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
     .replace(/\[\[([^\]|]*)(?:\|([^\]]*))?\]\]/g, (_, target, alias) => alias || target)
+    // Obsidian callout syntax `> [!note]`
+    .replace(/^[ \t]*>[ \t]*\[![^\]]+\][+-]?[ \t]*/gm, "")
     // HTML tags.
     .replace(/<[^>]+>/g, " ")
+    // Block IDs `^block-id`
+    .replace(/(?:^|\s)\^[a-zA-Z0-9-]+\s*$/gm, "")
     // Leading block markers: headings, quotes, list bullets, task boxes.
     .replace(/^[ \t]*#{1,6}[ \t]+/gm, "")
     .replace(/^[ \t]*>[ \t]?/gm, "")
-    .replace(/^[ \t]*[-*+][ \t]+\[[ xX]\][ \t]*/gm, "")
+    .replace(/^[ \t]*[-*+][ \t]+\[[^\]]\][ \t]*/gm, "")
     .replace(/^[ \t]*[-*+][ \t]+/gm, "")
     .replace(/^[ \t]*\d+[.)][ \t]+/gm, "")
     // Thematic breaks and setext underlines.

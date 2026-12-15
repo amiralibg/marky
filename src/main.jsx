@@ -1,10 +1,10 @@
-import React from "react";
+import React, { lazy, Suspense } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import App from "./App.jsx";
-import NoteWindow from "./components/NoteWindow.jsx";
+const NoteWindow = lazy(() => import("./components/NoteWindow.jsx"));
 import { applyPlatformAttribute } from "./utils/platform.js";
 import useSettingsStore, { applyReadingFont } from "./store/settingsStore.js";
 import { applyWindowTranslucency } from "./utils/windowTranslucency.js";
@@ -58,7 +58,13 @@ if (!import.meta.env.DEV) {
 // Use createRoot without StrictMode in production for better performance
 const root = createRoot(document.getElementById("root"));
 
-const Root = noteParam ? <NoteWindow filePath={noteParam} /> : <App />;
+const Root = noteParam ? (
+  <Suspense fallback={null}>
+    <NoteWindow filePath={noteParam} />
+  </Suspense>
+) : (
+  <App />
+);
 const initialUI = import.meta.env.DEV ? <React.StrictMode>{Root}</React.StrictMode> : Root;
 
 // Every window is created hidden. Rust has already put the remembered

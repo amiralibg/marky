@@ -100,8 +100,14 @@ const ExportModal = ({ isOpen, onClose, note }) => {
           onClose();
         }
       } else if (exportFormat === "pdf") {
-        const filePath = await exportMarkdownToPdf(note.name, note.content || "");
-        if (filePath) {
+        const result = await exportMarkdownToPdf(note.name, note.content || "", marked);
+        if (result?.printed) {
+          addNotification(
+            "Opened print dialog — choose Save as PDF for full Persian/Unicode support",
+            "info"
+          );
+          onClose();
+        } else if (result) {
           addNotification("PDF exported successfully!", "success");
           onClose();
         }

@@ -13,4 +13,10 @@ describe("slugify", () => {
   it("preserves existing repeated spacing behavior", () => {
     expect(slugify("A   B")).toBe("a-b");
   });
+
+  it("preserves Persian and Unicode letters, numerals, and ZWNJ", () => {
+    expect(slugify("مقدمه پروژه")).toBe("مقدمه-پروژه");
+    expect(slugify("بخش ۱: شروع سریع!")).toBe("بخش-۱-شروع-سریع");
+    expect(slugify("می‌خواهم شروع کنم")).toBe("می‌خواهم-شروع-کنم");
+  });
 });

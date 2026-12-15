@@ -199,9 +199,6 @@ pub fn respond(roots: &DocumentRoots, request: &Request<Vec<u8>>) -> Response<Ve
     let Some(file) = resolve_in_root(&root, &rest) else {
         return plain(StatusCode::NOT_FOUND);
     };
-    let Ok(bytes) = std::fs::read(&file) else {
-        return plain(StatusCode::NOT_FOUND);
-    };
     let mime = mime_for(&file);
     let mut builder = Response::builder()
         .status(StatusCode::OK)
@@ -212,9 +209,17 @@ pub fn respond(roots: &DocumentRoots, request: &Request<Vec<u8>>) -> Response<Ve
     if mime.starts_with("text/html") || mime == "image/svg+xml" {
         builder = builder.header("Content-Security-Policy", PAGE_POLICY);
     }
+    // Avoid loading the entire file into RAM just to answer a HEAD request.
     let body = if request.method() == tauri::http::Method::HEAD {
+        let Ok(meta) = std::fs::metadata(&file) else {
+            return plain(StatusCode::NOT_FOUND);
+        };
+        builder = builder.header(header::CONTENT_LENGTH, meta.len().to_string());
         Vec::new()
     } else {
+        let Ok(bytes) = std::fs::read(&file) else {
+            return plain(StatusCode::NOT_FOUND);
+        };
         bytes
     };
     builder

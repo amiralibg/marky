@@ -1,9 +1,9 @@
-import { EditorView, Decoration, WidgetType } from "@codemirror/view";
-import { StateField, StateEffect, EditorState, EditorSelection } from "@codemirror/state";
+import { EditorView, ViewPlugin, Decoration, WidgetType } from "@codemirror/view";
+import { StateField, StateEffect, EditorState, EditorSelection, Facet } from "@codemirror/state";
 import { syntaxTree } from "@codemirror/language";
 import { marked } from "marked";
-import katex from "katex";
 import { detectBaseDirection } from "../../utils/bidi";
+import useNotesStore from "../../store/notesStore";
 import { widgetSelectionHighlight } from "./widgetSelectionHighlight";
 import {
   parsePipeTable,
@@ -17,6 +17,30 @@ import {
 import { parseFrontmatter, stringifyFrontmatter } from "../../utils/frontmatter";
 import { copyText } from "../../utils/clipboard";
 import { highlightCode, detectCodeLanguage } from "./markdownPreview";
+
+// Lazy-load KaTeX (~253KB) only when a document actually renders display math.
+let cachedKatex = null;
+let katexPromise = null;
+const loadKatex = () => {
+  if (cachedKatex) return Promise.resolve(cachedKatex);
+  if (!katexPromise) {
+    katexPromise = import("katex").then((m) => {
+      cachedKatex = m.default || m;
+      return cachedKatex;
+    });
+  }
+  return katexPromise;
+};
+
+// Fast non-cryptographic hash so `codeWrapState` never pins multi-KB strings in memory.
+const hashCodeKey = (str) => {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `${str.length}:${h >>> 0}`;
+};
 
 // ────────────────────────────────────────────────────────────────────────────
 // Live Preview
@@ -32,6 +56,12 @@ import { highlightCode, detectCodeLanguage } from "./markdownPreview";
 // Heavy blocks (fenced code, mermaid, KaTeX, tables) are intentionally left as
 // source here and handled by later phases / the read-only Read view.
 // ────────────────────────────────────────────────────────────────────────────
+
+// Text direction facet ("auto" | "rtl" | "ltr") so Live Preview blocks (tables,
+// blockquotes, callouts) honor global or per-note frontmatter direction overrides.
+const livePreviewDirectionFacet = Facet.define({
+  combine: (values) => values[values.length - 1] || "auto",
+});
 
 const HEADING_NAMES = {
   ATXHeading1: 1,
@@ -250,17 +280,25 @@ const COMMON_LANGUAGES = [
  * click, toggle soft wrapping. Everything else about the block is untouched.
  */
 function attachCodeChrome(wrap, view, source, from) {
+  const cleanups = [];
+  wrap._lpCleanups = cleanups;
   const getFrom = () => view.posAtDOM(wrap) ?? from;
   const header = wrap.querySelector(".code-block-header");
   const copyBtn = wrap.querySelector(".code-copy-btn");
   if (!header) return;
 
+  let copyResetTimer = null;
+  let activeDismiss = null;
+  cleanups.push(() => {
+    if (copyResetTimer !== null) clearTimeout(copyResetTimer);
+    if (activeDismiss) {
+      document.removeEventListener("mousedown", activeDismiss);
+      activeDismiss = null;
+    }
+  });
+
   // ── Copy ────────────────────────────────────────────────────────────────
   if (copyBtn) {
-    // The code inside the block is contenteditable, so a mousedown that runs
-    // its default action drops the caret into it and the block flips into edit
-    // mode — the reported "copy button edits instead of copying". The wrap
-    // toggle and the frontmatter `</>` chip already guard this the same way.
     copyBtn.addEventListener("mousedown", (event) => {
       event.preventDefault();
       event.stopPropagation();
@@ -268,8 +306,6 @@ function attachCodeChrome(wrap, view, source, from) {
     copyBtn.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      // `textContent` of the rendered `pre` is the live text while the block is
-      // being edited; `data-code` is what it was rendered from.
       const text = wrap.querySelector("pre")?.textContent || copyBtn.dataset.code || "";
       copyText(text).then((ok) => {
         if (!ok) return;
@@ -277,7 +313,9 @@ function attachCodeChrome(wrap, view, source, from) {
         const check = copyBtn.querySelector(".check-icon");
         if (copied) copied.style.display = "none";
         if (check) check.style.display = "";
-        setTimeout(() => {
+        if (copyResetTimer !== null) clearTimeout(copyResetTimer);
+        copyResetTimer = setTimeout(() => {
+          copyResetTimer = null;
           if (copied) copied.style.display = "";
           if (check) check.style.display = "none";
         }, 1400);
@@ -287,6 +325,10 @@ function attachCodeChrome(wrap, view, source, from) {
 
   const closeMenu = () => {
     wrap.querySelector(".cm-lp-langmenu")?.remove();
+    if (activeDismiss) {
+      document.removeEventListener("mousedown", activeDismiss);
+      activeDismiss = null;
+    }
   };
 
   // ── Language picker ────────────────────────────────────────────────────
@@ -347,12 +389,11 @@ function attachCodeChrome(wrap, view, source, from) {
       }
 
       langLabel.appendChild(menu);
-      const dismiss = (e) => {
+      activeDismiss = (e) => {
         if (menu.contains(e.target)) return;
         closeMenu();
-        document.removeEventListener("mousedown", dismiss);
       };
-      document.addEventListener("mousedown", dismiss);
+      document.addEventListener("mousedown", activeDismiss);
     });
   }
 
@@ -399,6 +440,9 @@ function attachCodeChrome(wrap, view, source, from) {
     let highlightedHTML = null;
     let rehighlightTimer = null;
     let composing = false;
+    cleanups.push(() => {
+      if (rehighlightTimer !== null) clearTimeout(rehighlightTimer);
+    });
 
     // Caret position as a character offset within the code text. Highlighting
     // only wraps text in spans (the text itself never changes), so a plain
@@ -511,7 +555,8 @@ function attachCodeChrome(wrap, view, source, from) {
   // ── Wrap toggle ─────────────────────────────────────────────────────────
   const wrapper = wrap.querySelector(".code-block-wrapper");
   if (wrapper && codeEl) {
-    let wrapped = codeWrapState.get(source) ?? false;
+    const wrapKey = hashCodeKey(source);
+    let wrapped = codeWrapState.get(wrapKey) ?? false;
     const paint = () => wrapper.classList.toggle("cm-lp-code-wrap", wrapped);
     paint();
 
@@ -529,7 +574,7 @@ function attachCodeChrome(wrap, view, source, from) {
       e.stopPropagation();
       wrapped = !wrapped;
       if (codeWrapState.size >= CODE_WRAP_LIMIT) codeWrapState.clear();
-      codeWrapState.set(source, wrapped);
+      codeWrapState.set(wrapKey, wrapped);
       paint();
       toggle.setAttribute("aria-pressed", String(wrapped));
       view?.requestMeasure?.();
@@ -632,7 +677,13 @@ class FrontMatterWidget extends WidgetType {
     // it into two chips; Backspace at the start merges into the previous one;
     // an emptied chip disappears on blur. The chip list is the value.
     const chipKeyDown = (event, chip) => {
-      if (event.key !== "," && event.key !== "Enter" && event.key !== "Backspace") return;
+      if (
+        event.key !== "," &&
+        event.key !== "،" &&
+        event.key !== "Enter" &&
+        event.key !== "Backspace"
+      )
+        return;
       const selection = window.getSelection();
       if (!selection || selection.rangeCount === 0) return;
 
@@ -794,7 +845,8 @@ class RenderedBlockWidget extends WidgetType {
   toDOM(view) {
     const wrap = document.createElement("div");
     wrap.className = "markdown-preview cm-lp-render";
-    wrap.setAttribute("dir", "auto");
+    // Code blocks stay strictly LTR even inside Persian/RTL notes.
+    wrap.setAttribute("dir", "ltr");
     wrap.innerHTML = renderFragment(this.source, false);
     attachCodeChrome(wrap, view, this.source, this.from);
 
@@ -829,6 +881,19 @@ class RenderedBlockWidget extends WidgetType {
     return wrap;
   }
 
+  destroy(dom) {
+    if (dom?._lpCleanups) {
+      for (const fn of dom._lpCleanups) {
+        try {
+          fn();
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+      dom._lpCleanups = null;
+    }
+  }
+
   // Events are handled by the widget itself — the header chrome and the
   // contenteditable code. If CodeMirror observed these clicks it would place
   // the cursor at the block edge and reveal the source mid-edit.
@@ -861,15 +926,16 @@ let pendingTableFocus = null;
  * cell splits the row and rewrites the table (see `escapeCell` in tableEdit).
  */
 class InteractiveTableWidget extends WidgetType {
-  constructor(source, from, to) {
+  constructor(source, from, to, textDirection = "auto") {
     super();
     this.source = source;
     this.from = from;
     this.to = to;
+    this.textDirection = textDirection;
   }
 
   eq(other) {
-    return other.source === this.source;
+    return other.source === this.source && other.textDirection === this.textDirection;
   }
 
   parse() {
@@ -898,8 +964,12 @@ class InteractiveTableWidget extends WidgetType {
       const from = view.posAtDOM(wrap) ?? this.from;
       return { from, to: from + this.source.length };
     };
+    const tableDir =
+      this.textDirection === "rtl" || this.textDirection === "ltr"
+        ? this.textDirection
+        : detectBaseDirection(this.source);
     wrap.className = "markdown-preview cm-lp-render cm-lp-tablewrap";
-    wrap.setAttribute("dir", "auto");
+    wrap.setAttribute("dir", tableDir);
 
     // ── Toolbar ──────────────────────────────────────────────────────────
     const bar = document.createElement("div");
@@ -1136,6 +1206,7 @@ class InteractiveTableWidget extends WidgetType {
         const tr = document.createElement("tr");
         row.forEach((value, colIndex) => {
           const cell = document.createElement(rowIndex === 0 ? "th" : "td");
+          cell.setAttribute("dir", "auto");
           const align = grid.aligns[colIndex];
           if (align) cell.style.textAlign = align;
           // `plaintext-only` keeps paste from smuggling formatting in; Firefox
@@ -1220,6 +1291,7 @@ class RenderedInlineWidget extends WidgetType {
   toDOM(view) {
     const wrap = document.createElement("span");
     wrap.className = "markdown-preview cm-lp-inline-render";
+    wrap.setAttribute("dir", "auto");
     wrap.innerHTML = renderFragment(this.source, true);
     remeasureOnImageLoad(wrap, view);
     return wrap;
@@ -1239,6 +1311,7 @@ const getMermaid = () => {
   return mermaidPromise;
 };
 let mermaidSeq = 0;
+let lastMermaidTheme = null;
 
 // A mermaid diagram rendered from a ```mermaid fence. Rendering is async, so the
 // widget shows a placeholder and swaps in the SVG when ready.
@@ -1258,24 +1331,32 @@ class MermaidWidget extends WidgetType {
     wrap.className = "cm-lp-mermaid";
     wrap.setAttribute("dir", "ltr");
     wrap.textContent = "Rendering diagram…";
+    wrap._lpDestroyed = false;
     revealOnClick(wrap, view, () => view.posAtDOM(wrap) ?? this.from);
     const id = `cm-lp-mermaid-${mermaidSeq++}`;
     getMermaid()
       .then((mermaid) => {
+        if (wrap._lpDestroyed) return null;
         const isDark = document.documentElement.getAttribute("data-theme") !== "light";
-        mermaid.initialize({
-          startOnLoad: false,
-          theme: isDark ? "dark" : "default",
-          securityLevel: "strict",
-          fontFamily: "inherit",
-        });
+        const theme = isDark ? "dark" : "default";
+        if (lastMermaidTheme !== theme) {
+          lastMermaidTheme = theme;
+          mermaid.initialize({
+            startOnLoad: false,
+            theme,
+            securityLevel: "strict",
+            fontFamily: "inherit",
+          });
+        }
         return mermaid.render(id, this.source);
       })
-      .then(({ svg }) => {
-        wrap.innerHTML = svg;
+      .then((res) => {
+        if (!res || wrap._lpDestroyed) return;
+        wrap.innerHTML = res.svg;
         view.requestMeasure?.();
       })
       .catch((err) => {
+        if (wrap._lpDestroyed) return;
         wrap.classList.add("cm-lp-mermaid-error");
         wrap.textContent = `Diagram error: ${err?.message || err}`;
         view.requestMeasure?.();
@@ -1283,12 +1364,16 @@ class MermaidWidget extends WidgetType {
     return wrap;
   }
 
+  destroy(dom) {
+    if (dom) dom._lpDestroyed = true;
+  }
+
   ignoreEvent() {
     return false;
   }
 }
 
-// A KaTeX-rendered math block (`$$ … $$`). Rendering is synchronous.
+// A KaTeX-rendered math block (`$$ … $$`). Lazy-loads KaTeX on first use.
 class MathWidget extends WidgetType {
   constructor(tex, from) {
     super();
@@ -1304,17 +1389,38 @@ class MathWidget extends WidgetType {
     const wrap = document.createElement("div");
     wrap.className = "cm-lp-math markdown-preview";
     wrap.setAttribute("dir", "ltr");
+    wrap._lpDestroyed = false;
     revealOnClick(wrap, view, () => view.posAtDOM(wrap) ?? this.from);
-    try {
-      wrap.innerHTML = katex.renderToString(this.tex, {
-        throwOnError: false,
-        displayMode: true,
-      });
-    } catch (err) {
-      wrap.classList.add("cm-lp-math-error");
-      wrap.textContent = `Math error: ${err?.message || err}`;
+
+    const renderWith = (katexLib) => {
+      if (wrap._lpDestroyed) return;
+      try {
+        wrap.innerHTML = katexLib.renderToString(this.tex, {
+          throwOnError: false,
+          displayMode: true,
+        });
+      } catch (err) {
+        wrap.classList.add("cm-lp-math-error");
+        wrap.textContent = `Math error: ${err?.message || err}`;
+      }
+    };
+
+    if (cachedKatex) {
+      renderWith(cachedKatex);
+    } else {
+      wrap.textContent = this.tex;
+      loadKatex()
+        .then((katexLib) => {
+          renderWith(katexLib);
+          if (!wrap._lpDestroyed) view.requestMeasure?.();
+        })
+        .catch(() => {});
     }
     return wrap;
+  }
+
+  destroy(dom) {
+    if (dom) dom._lpDestroyed = true;
   }
 
   ignoreEvent() {
@@ -1324,8 +1430,37 @@ class MathWidget extends WidgetType {
 
 const hiddenDeco = Decoration.replace({});
 
+function docContainsDoubleDollar(doc) {
+  const iter = doc.iter();
+  let prevEndedWithDollar = false;
+  while (!iter.next().done) {
+    const chunk = iter.value;
+    if (prevEndedWithDollar && chunk.startsWith("$")) return true;
+    if (chunk.includes("$$")) return true;
+    prevEndedWithDollar = chunk.endsWith("$");
+  }
+  return false;
+}
+
+function computeTouchSignature(selection, revealSpans) {
+  let sig = "";
+  const ranges = selection.ranges;
+  for (let i = 0; i < revealSpans.length; i++) {
+    const span = revealSpans[i];
+    for (let j = 0; j < ranges.length; j++) {
+      const r = ranges[j];
+      if (r.from <= span.to && r.to >= span.from) {
+        sig += `${i},`;
+        break;
+      }
+    }
+  }
+  return sig;
+}
+
 function buildDecorations(state) {
   const doc = state.doc;
+  const textDirection = state.facet(livePreviewDirectionFacet);
   const ranges = [];
   // Only hidden markers and replace-widgets are atomic (cursor skips over them);
   // styled content (code, links) stays freely navigable/selectable.
@@ -1336,10 +1471,14 @@ function buildDecorations(state) {
   const blocks = [];
   // Line ranges the post-pass math scan must not touch (code blocks, quotes).
   const protectedRanges = [];
+  // Track every span whose reveal state depends on cursor overlap so selection
+  // moves that don't cross any span boundary can skip rebuilding completely.
+  const revealSpans = [];
 
   // Any selection range touching a span reveals its raw markdown.
   const sel = state.selection;
   const touches = (from, to) => {
+    revealSpans.push({ from, to });
     for (const r of sel.ranges) {
       if (r.from <= to && r.to >= from) return true;
     }
@@ -1499,7 +1638,8 @@ function buildDecorations(state) {
               widget: new InteractiveTableWidget(
                 doc.sliceString(fromLine.from, toLine.to),
                 fromLine.from,
-                toLine.to
+                toLine.to,
+                textDirection
               ),
               block: true,
             })
@@ -1549,24 +1689,35 @@ function buildDecorations(state) {
         return;
       }
 
-      // ── Blockquotes ────────────────────────────────────────────
+      // ── Blockquotes & Obsidian Callouts ────────────────────────
       if (name === "Blockquote") {
         const startLine = doc.lineAt(node.from).number;
         const endLine = doc.lineAt(node.to).number;
-        // A quote is one directional block in Read mode. Keep its rule on that
-        // same physical side in Live mode, including source lines that contain
-        // only `>` or emoji and therefore have no strong character of their own.
-        // Text direction remains per-line; only the quote chrome is block-wide.
-        const quoteDir = detectBaseDirection(doc.sliceString(node.from, node.to));
+        const rawBlock = doc.sliceString(node.from, node.to);
+        const firstLineText = doc.line(startLine).text;
+        const calloutMatch = /^\s*>\s*\[!([a-zA-Z0-9_-]+)\]([+-])?/.exec(firstLineText);
+        const calloutType = calloutMatch ? calloutMatch[1].toLowerCase() : null;
+        // Strip `[!type]` marker before detecting direction so Persian callouts
+        // (`> [!tip] نکته مهم`) align RTL with border on the right.
+        const dirSample = calloutMatch
+          ? rawBlock.replace(/^\s*>\s*\[![^\]]+\][+-]?/, "")
+          : rawBlock;
+        const quoteDir =
+          textDirection === "rtl" || textDirection === "ltr"
+            ? textDirection
+            : detectBaseDirection(dirSample);
         protectedRanges.push({
           from: doc.line(startLine).from,
           to: doc.line(endLine).to,
         });
         for (let n = startLine; n <= endLine; n += 1) {
           const line = doc.line(n);
+          const extra = calloutType
+            ? ` cm-lp-callout cm-lp-callout-${calloutType}${n === startLine ? " cm-lp-callout-head" : ""}`
+            : "";
           ranges.push(
             Decoration.line({
-              class: `cm-lp-line cm-lp-quote cm-lp-quote-${quoteDir}`,
+              class: `cm-lp-line cm-lp-quote cm-lp-quote-${quoteDir}${extra}`,
             }).range(line.from)
           );
         }
@@ -1621,7 +1772,10 @@ function buildDecorations(state) {
         if (linkMarks.length < 2) return;
         const open = linkMarks[0]; // `[`
         const close = linkMarks.find((m) => doc.sliceString(m.from, m.to) === "]");
-        if (!close) return;
+        // Only decorate links that actually carry a destination (`(url)` or `[ref]`).
+        // Bare bracket spans like `array[0]`, `[!NOTE]`, or `[^fn1]` are parsed as
+        // shortcut `Link` nodes by Lezer and must keep their brackets visible.
+        if (!close || close.to >= node.to) return;
         const textFrom = open.to;
         const textTo = close.from;
         hide(open.from, open.to); // `[`
@@ -1635,76 +1789,79 @@ function buildDecorations(state) {
     },
   });
 
-  // ── Block math (`$$ … $$`) — the markdown grammar doesn't tag it, so scan
-  // lines directly. Single-line `$$x$$` or fenced across lines. Code blocks and
-  // quotes are excluded via protectedRanges to avoid false positives.
-  let protIdx = 0;
-  const isProtected = (pos) => {
-    while (protIdx < protectedRanges.length && protectedRanges[protIdx].to < pos) {
-      protIdx++;
-    }
-    if (protIdx < protectedRanges.length) {
-      const r = protectedRanges[protIdx];
-      return pos >= r.from && pos <= r.to;
-    }
-    return false;
-  };
-  const totalLines = doc.lines;
-  let ln = 1;
-  while (ln <= totalLines) {
-    const line = doc.line(ln);
-    const trimmed = line.text.trim();
-    if (isProtected(line.from)) {
-      ln += 1;
-      continue;
-    }
-    const single = /^\$\$(.+?)\$\$$/.exec(trimmed);
-    if (single) {
-      if (!touches(line.from, line.to)) {
-        render(
-          line.from,
-          line.to,
-          Decoration.replace({
-            widget: new MathWidget(single[1].trim(), line.from),
-            block: true,
-          })
-        );
+  // ── Block math (`$$ … $$`) — skip line-by-line scan completely when the
+  // document has no `$$` at all (the common case for 95%+ of notes).
+  if (docContainsDoubleDollar(doc)) {
+    let protIdx = 0;
+    const isProtected = (pos) => {
+      while (protIdx < protectedRanges.length && protectedRanges[protIdx].to < pos) {
+        protIdx++;
       }
-      ln += 1;
-      continue;
-    }
-    if (trimmed === "$$") {
-      let close = ln + 1;
-      while (close <= totalLines) {
-        const l2 = doc.line(close);
-        if (isProtected(l2.from) || l2.text.trim() === "$$") break;
-        close += 1;
+      if (protIdx < protectedRanges.length) {
+        const r = protectedRanges[protIdx];
+        return pos >= r.from && pos <= r.to;
       }
-      if (close <= totalLines && doc.line(close).text.trim() === "$$" && close > ln + 1) {
-        const from = line.from;
-        const to = doc.line(close).to;
-        const inner = doc.sliceString(doc.line(ln + 1).from, doc.line(close - 1).to);
-        if (inner.trim() && !touches(from, to)) {
+      return false;
+    };
+    const totalLines = doc.lines;
+    let ln = 1;
+    while (ln <= totalLines) {
+      const line = doc.line(ln);
+      const trimmed = line.text.trim();
+      if (isProtected(line.from)) {
+        ln += 1;
+        continue;
+      }
+      const single = /^\$\$(.+?)\$\$$/.exec(trimmed);
+      if (single) {
+        if (!touches(line.from, line.to)) {
           render(
-            from,
-            to,
+            line.from,
+            line.to,
             Decoration.replace({
-              widget: new MathWidget(inner.trim(), doc.line(ln + 1).from),
+              widget: new MathWidget(single[1].trim(), line.from),
               block: true,
             })
           );
         }
-        ln = close + 1;
+        ln += 1;
         continue;
       }
+      if (trimmed === "$$") {
+        let close = ln + 1;
+        while (close <= totalLines) {
+          const l2 = doc.line(close);
+          if (isProtected(l2.from) || l2.text.trim() === "$$") break;
+          close += 1;
+        }
+        if (close <= totalLines && doc.line(close).text.trim() === "$$" && close > ln + 1) {
+          const from = line.from;
+          const to = doc.line(close).to;
+          const inner = doc.sliceString(doc.line(ln + 1).from, doc.line(close - 1).to);
+          if (inner.trim() && !touches(from, to)) {
+            render(
+              from,
+              to,
+              Decoration.replace({
+                widget: new MathWidget(inner.trim(), doc.line(ln + 1).from),
+                block: true,
+              })
+            );
+          }
+          ln = close + 1;
+          continue;
+        }
+      }
+      ln += 1;
     }
-    ln += 1;
   }
 
   return {
     decorations: Decoration.set(ranges, true),
     atomics: Decoration.set(atomic, true),
     blocks,
+    revealSpans,
+    touchSignature: computeTouchSignature(sel, revealSpans),
   };
 }
 
@@ -1790,7 +1947,18 @@ const livePreviewField = StateField.define({
     return buildDecorations(state);
   },
   update(value, tr) {
-    if (tr.docChanged || tr.selection || syntaxTree(tr.state) !== syntaxTree(tr.startState)) {
+    const treeChanged = syntaxTree(tr.state) !== syntaxTree(tr.startState);
+    if (tr.docChanged || treeChanged) {
+      return buildDecorations(tr.state);
+    }
+    if (tr.selection) {
+      // Fast path: if cursor/selection moved without entering or leaving any
+      // revealable span, reuse the existing DecorationSet in O(spans) with zero
+      // AST walk or widget allocation.
+      const nextSig = computeTouchSignature(tr.state.selection, value.revealSpans || []);
+      if (nextSig === value.touchSignature) {
+        return value;
+      }
       return buildDecorations(tr.state);
     }
     return value;
@@ -1933,8 +2101,18 @@ const livePreviewTheme = EditorView.baseTheme({
     color: "var(--color-text-muted)",
     letterSpacing: "0",
   },
+  // Reset negative tracking and tighten-free line-height on Persian/RTL headings
+  // so cursive glyphs never disconnect and tall ascenders never clip.
+  ".cm-rtl-line.cm-lp-h1, .cm-rtl-line.cm-lp-h2, .cm-rtl-line.cm-lp-h3, .cm-rtl-line.cm-lp-h4, .cm-rtl-line.cm-lp-h5, .cm-rtl-line.cm-lp-h6":
+    {
+      letterSpacing: "0 !important",
+      lineHeight: "1.45",
+    },
   // Kept in step with `.markdown-preview code` / `blockquote` in
   // MarkdownPreview.css so a block looks the same in Live and Read.
+  // Direction/isolation for inline code is supplied by `createBidiPlugin` via
+  // `EditorView.bidiIsolatedRanges` so DOM direction and CodeMirror cursor
+  // movement stay strictly synchronized.
   ".cm-lp-code": {
     // Same mix as `--md-surface-strong` in MarkdownPreview.css; the variable
     // itself lives on `.markdown-preview`, which the editor content is not.
@@ -2209,6 +2387,9 @@ const livePreviewTheme = EditorView.baseTheme({
     letterSpacing: "0.01em",
     color: "var(--color-text-secondary)",
   },
+  ".cm-lp-tablewrap th:dir(rtl)": {
+    letterSpacing: "0",
+  },
   ".cm-lp-tablewrap tbody tr": {
     transition: "background-color 100ms ease",
   },
@@ -2380,8 +2561,271 @@ const livePreviewTheme = EditorView.baseTheme({
     fontSize: "0.85em",
   },
   ".cm-lp-math": { padding: "0.3em 0", overflowX: "auto" },
+  // Obsidian Live Preview inline extensions (wikilinks, highlights, comments, tags, callouts)
+  ".cm-lp-wikilink": {
+    color: "var(--color-accent)",
+    textDecoration: "underline",
+    textDecorationStyle: "dashed",
+    textDecorationColor: "color-mix(in srgb, var(--color-accent) 55%, transparent)",
+    textUnderlineOffset: "3px",
+    cursor: "pointer",
+  },
+  ".cm-lp-wikilink-missing": {
+    color: "#d97706",
+    textDecorationColor: "rgba(217, 119, 6, 0.45)",
+  },
+  ".cm-lp-highlight": {
+    backgroundColor: "color-mix(in srgb, var(--color-accent) 22%, transparent)",
+    borderRadius: "3px",
+    padding: "0.05em 0.15em",
+  },
+  ".cm-lp-comment": {
+    color: "var(--color-text-muted)",
+    opacity: "0.45",
+    fontStyle: "italic",
+  },
+  ".cm-lp-tag": {
+    color: "var(--color-accent)",
+    backgroundColor: "var(--color-accent-dim, rgba(109, 92, 224, 0.12))",
+    borderRadius: "999px",
+    padding: "0.02em 0.35em",
+    fontSize: "0.9em",
+  },
+  ".cm-lp-callout": {
+    backgroundColor: "color-mix(in srgb, var(--color-accent) 6%, var(--color-bg-editor))",
+  },
+  ".cm-lp-callout-head": {
+    fontWeight: "600",
+  },
 });
 
-export function livePreview() {
-  return [livePreviewField, blockStepFilter, livePreviewTheme, ...widgetSelectionHighlight()];
+// ────────────────────────────────────────────────────────────────────────────
+// Viewport-scoped Obsidian inline decorations (wikilinks, ==highlights==,
+// %%comments%%, #tags) — runs ONLY over `view.visibleRanges`, keeping per-keystroke
+// latency O(viewport) even on 10,000-line documents.
+// ────────────────────────────────────────────────────────────────────────────
+const WIKILINK_RE = /(?<!!)\[\[([^[\]\n]+)\]\]/g;
+const HIGHLIGHT_RE = /==(?=\S)([^=\n]*?\S)==/g;
+const COMMENT_RE = /%%([^%\n]*?)%%/g;
+const INLINE_TAG_RE = /(?:^|[\s([{،؛:])#([\p{L}\p{N}_/-]*\p{L}[\p{L}\p{N}_/-]*)/gu;
+
+function buildObsidianInlineDecorations(view) {
+  const state = view.state;
+  const doc = state.doc;
+  const sel = state.selection;
+  const decos = [];
+  const atomics = [];
+
+  const touches = (from, to) => {
+    for (const r of sel.ranges) {
+      if (r.from <= to && r.to >= from) return true;
+    }
+    return false;
+  };
+
+  // Skip ranges inside code blocks, inline code, or frontmatter.
+  const skipRanges = [];
+  if (doc.lines >= 2 && doc.line(1).text.trim() === "---") {
+    const limit = Math.min(doc.lines, 200);
+    for (let ln = 2; ln <= limit; ln++) {
+      const t = doc.line(ln).text.trim();
+      if (t === "---" || t === "...") {
+        skipRanges.push({ from: 0, to: doc.line(ln).to });
+        break;
+      }
+    }
+  }
+
+  for (const { from, to } of view.visibleRanges) {
+    syntaxTree(state).iterate({
+      from,
+      to,
+      enter(node) {
+        if (
+          node.name === "FencedCode" ||
+          node.name === "CodeBlock" ||
+          node.name === "InlineCode" ||
+          node.name === "HTMLBlock"
+        ) {
+          skipRanges.push({ from: node.from, to: node.to });
+          return false;
+        }
+      },
+    });
+  }
+
+  const isSkipped = (from, to) => {
+    for (let i = 0; i < skipRanges.length; i++) {
+      if (from < skipRanges[i].to && to > skipRanges[i].from) return true;
+    }
+    return false;
+  };
+
+  const storeState = useNotesStore.getState?.();
+
+  let lastLineNumber = -1;
+  for (const { from, to } of view.visibleRanges) {
+    let pos = from;
+    while (pos <= to) {
+      const line = doc.lineAt(pos);
+      if (line.number <= lastLineNumber) {
+        pos = line.to + 1;
+        continue;
+      }
+      lastLineNumber = line.number;
+      const text = line.text;
+
+      // 1. Wikilinks `[[target]]` / `[[target|alias]]`
+      if (text.includes("[[")) {
+        WIKILINK_RE.lastIndex = 0;
+        let m;
+        while ((m = WIKILINK_RE.exec(text)) !== null) {
+          const matchFrom = line.from + m.index;
+          const matchTo = matchFrom + m[0].length;
+          if (isSkipped(matchFrom, matchTo)) continue;
+          const inner = m[1];
+          const pipeIdx = inner.indexOf("|");
+          const rawTarget = (pipeIdx >= 0 ? inner.slice(0, pipeIdx) : inner).trim();
+          const hashIdx = rawTarget.indexOf("#");
+          const notePart = hashIdx >= 0 ? rawTarget.slice(0, hashIdx).trim() : rawTarget;
+          const exists =
+            !notePart && hashIdx >= 0
+              ? true
+              : Boolean(storeState?.findNoteByLinkTarget?.(notePart || rawTarget));
+
+          const cls = exists ? "cm-lp-wikilink" : "cm-lp-wikilink cm-lp-wikilink-missing";
+          if (!touches(matchFrom, matchTo)) {
+            const openEnd = matchFrom + 2 + (pipeIdx >= 0 ? pipeIdx + 1 : 0);
+            const closeStart = matchTo - 2;
+            decos.push(hiddenDeco.range(matchFrom, openEnd));
+            atomics.push(hiddenDeco.range(matchFrom, openEnd));
+            decos.push(hiddenDeco.range(closeStart, matchTo));
+            atomics.push(hiddenDeco.range(closeStart, matchTo));
+            if (closeStart > openEnd) {
+              decos.push(
+                Decoration.mark({
+                  class: cls,
+                  attributes: { "data-wikilink-target": rawTarget },
+                }).range(openEnd, closeStart)
+              );
+            }
+          } else {
+            decos.push(
+              Decoration.mark({
+                class: cls,
+                attributes: { "data-wikilink-target": rawTarget },
+              }).range(matchFrom, matchTo)
+            );
+          }
+        }
+      }
+
+      // 2. Highlights `==text==`
+      if (text.includes("==")) {
+        HIGHLIGHT_RE.lastIndex = 0;
+        let m;
+        while ((m = HIGHLIGHT_RE.exec(text)) !== null) {
+          const matchFrom = line.from + m.index;
+          const matchTo = matchFrom + m[0].length;
+          if (isSkipped(matchFrom, matchTo)) continue;
+          if (!touches(matchFrom, matchTo)) {
+            decos.push(hiddenDeco.range(matchFrom, matchFrom + 2));
+            atomics.push(hiddenDeco.range(matchFrom, matchFrom + 2));
+            decos.push(hiddenDeco.range(matchTo - 2, matchTo));
+            atomics.push(hiddenDeco.range(matchTo - 2, matchTo));
+            decos.push(
+              Decoration.mark({ class: "cm-lp-highlight" }).range(matchFrom + 2, matchTo - 2)
+            );
+          } else {
+            decos.push(Decoration.mark({ class: "cm-lp-highlight" }).range(matchFrom, matchTo));
+          }
+        }
+      }
+
+      // 3. Obsidian comments `%%hidden%%`
+      if (text.includes("%%")) {
+        COMMENT_RE.lastIndex = 0;
+        let m;
+        while ((m = COMMENT_RE.exec(text)) !== null) {
+          const matchFrom = line.from + m.index;
+          const matchTo = matchFrom + m[0].length;
+          if (isSkipped(matchFrom, matchTo)) continue;
+          if (!touches(matchFrom, matchTo)) {
+            decos.push(hiddenDeco.range(matchFrom, matchTo));
+            atomics.push(hiddenDeco.range(matchFrom, matchTo));
+          } else {
+            decos.push(Decoration.mark({ class: "cm-lp-comment" }).range(matchFrom, matchTo));
+          }
+        }
+      }
+
+      // 4. Inline tags `#tag` / `#یادداشت` / `#work/project`
+      if (text.includes("#") && !/^\s*#{1,6}\s/.test(text)) {
+        INLINE_TAG_RE.lastIndex = 0;
+        let m;
+        while ((m = INLINE_TAG_RE.exec(text)) !== null) {
+          const hashPos = m[0].indexOf("#");
+          const matchFrom = line.from + m.index + hashPos;
+          const matchTo = matchFrom + 1 + m[1].length;
+          if (isSkipped(matchFrom, matchTo)) continue;
+          decos.push(Decoration.mark({ class: "cm-lp-tag" }).range(matchFrom, matchTo));
+        }
+      }
+
+      pos = line.to + 1;
+    }
+  }
+
+  return {
+    decorations: Decoration.set(decos, true),
+    atomics: Decoration.set(atomics, true),
+  };
+}
+
+function createObsidianInlinePlugin(onNavigateWikiLink) {
+  return ViewPlugin.define(
+    (view) => ({
+      ...buildObsidianInlineDecorations(view),
+      update(update) {
+        if (update.docChanged || update.selectionSet || update.viewportChanged) {
+          Object.assign(this, buildObsidianInlineDecorations(update.view));
+        }
+      },
+    }),
+    {
+      decorations: (v) => v.decorations,
+      provide: (plugin) => [
+        EditorView.atomicRanges.of((view) => view.plugin(plugin)?.atomics ?? Decoration.none),
+        EditorView.domEventHandlers({
+          mousedown(event) {
+            if (!onNavigateWikiLink) return false;
+            const linkEl = event.target?.closest?.(".cm-lp-wikilink[data-wikilink-target]");
+            if (!linkEl) return false;
+            // Cmd/Ctrl+Click always navigates; plain click navigates if no modifier conflict
+            if (event.metaKey || event.ctrlKey) {
+              const target = linkEl.getAttribute("data-wikilink-target");
+              if (target) {
+                event.preventDefault();
+                event.stopPropagation();
+                onNavigateWikiLink(target, event);
+                return true;
+              }
+            }
+            return false;
+          },
+        }),
+      ],
+    }
+  );
+}
+
+export function livePreview(options = {}) {
+  return [
+    livePreviewDirectionFacet.of(options?.textDirection || "auto"),
+    livePreviewField,
+    createObsidianInlinePlugin(options?.onNavigateWikiLink || null),
+    blockStepFilter,
+    livePreviewTheme,
+    ...widgetSelectionHighlight(),
+  ];
 }

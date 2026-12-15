@@ -1,5 +1,6 @@
 import { autocompletion } from "@codemirror/autocomplete";
 import { isHtmlDocument } from "../../utils/documentKind";
+import { normalizePersianText } from "../../utils/bidi";
 
 // "/" slash commands — insert markdown blocks by name, so users who don't know
 // the syntax can still add headings, lists, code, etc. Each row shows an icon,
@@ -65,6 +66,14 @@ const SLASH_BLOCKS = [
     md: "| Column | Column |\n| --- | --- |\n| Cell | Cell |\n",
     detail: "| … |",
   },
+  {
+    key: "callout",
+    label: "Callout",
+    desc: "Obsidian-style callout box",
+    md: "> [!note] Title\n> ",
+    detail: "[!note]",
+    aliases: ["admonition", "info", "tip", "warning"],
+  },
 ];
 
 // lucide-style icons rendered inside each block row's tile.
@@ -90,6 +99,7 @@ const SLASH_ICONS = {
   table: svg(
     '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M3 15h18M9 4v16"/>'
   ),
+  callout: svg('<circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/>'),
 };
 
 // Builds the leading icon tile for a block row. Returns null for non-block
@@ -177,34 +187,62 @@ export function createWikiLinkAutocomplete(getNotes, getTags = () => []) {
       return null;
     }
 
-    // Filter and create completion options
-    const options = notes
-      .filter((note) => {
-        if (!searchText) return true;
-        return note.name.toLowerCase().includes(searchText.toLowerCase());
-      })
-      .map((note) => ({
-        label: note.name,
-        type: "text",
-        apply: (view, completion, from, to) => {
-          // Check if we need to add closing brackets
-          const textAfter = view.state.sliceDoc(to, to + 2);
-          const needsClosing = !textAfter.startsWith("]]");
+    // Filter and create completion options (matches note name AND frontmatter aliases,
+    // with Persian/Arabic normalization so `يادداشت` finds `یادداشت`).
+    const normalizedQuery = normalizePersianText(searchText).toLowerCase();
+    const options = [];
+    for (let i = 0; i < notes.length && options.length < 25; i++) {
+      const note = notes[i];
+      const normName = normalizePersianText(note.name || "").toLowerCase();
+      const target = isHtmlDocument(note) ? `${note.name}.html` : note.name;
 
-          // An HTML document is linked by its file name, so the link keeps
-          // naming the page even beside a note with the same name.
-          const target = isHtmlDocument(note) ? `${note.name}.html` : note.name;
-          const insertText = target + (needsClosing ? "]]" : "");
+      if (!normalizedQuery || normName.includes(normalizedQuery)) {
+        options.push({
+          label: note.name,
+          type: "text",
+          boost: normName.startsWith(normalizedQuery) ? 2 : 1,
+          apply: (view, completion, applyFrom, applyTo) => {
+            const textAfter = view.state.sliceDoc(applyTo, applyTo + 2);
+            const needsClosing = !textAfter.startsWith("]]");
+            const insertText = target + (needsClosing ? "]]" : "");
+            view.dispatch({
+              changes: { from: applyFrom, to: applyTo, insert: insertText },
+              selection: { anchor: applyFrom + insertText.length },
+            });
+          },
+          detail: isHtmlDocument(note) ? "HTML" : note.filePath ? "Note" : "New",
+          info: note.filePath || "Press Enter to insert",
+        });
+      }
 
-          view.dispatch({
-            changes: { from, to, insert: insertText },
-            selection: { anchor: from + insertText.length },
+      // Also surface frontmatter aliases (inserts `[[Note|Alias]]` just like Obsidian)
+      const aliases = note.properties?.aliases;
+      if (Array.isArray(aliases) && aliases.length > 0) {
+        for (let a = 0; a < aliases.length && options.length < 25; a++) {
+          const alias = aliases[a];
+          if (!alias) continue;
+          const normAlias = normalizePersianText(alias).toLowerCase();
+          if (normalizedQuery && !normAlias.includes(normalizedQuery)) continue;
+          if (!normalizedQuery) continue; // Keep empty-query list clean with primary titles
+          options.push({
+            label: alias,
+            type: "text",
+            boost: 0,
+            apply: (view, completion, applyFrom, applyTo) => {
+              const textAfter = view.state.sliceDoc(applyTo, applyTo + 2);
+              const needsClosing = !textAfter.startsWith("]]");
+              const insertText = `${target}|${alias}` + (needsClosing ? "]]" : "");
+              view.dispatch({
+                changes: { from: applyFrom, to: applyTo, insert: insertText },
+                selection: { anchor: applyFrom + insertText.length },
+              });
+            },
+            detail: `↳ ${note.name}`,
+            info: `Alias for ${note.name}`,
           });
-        },
-        detail: isHtmlDocument(note) ? "HTML" : note.filePath ? "Note" : "New",
-        info: note.filePath || "Press Enter to insert",
-      }))
-      .slice(0, 20); // Limit to 20 results for performance
+        }
+      }
+    }
 
     if (options.length === 0) {
       return null;
@@ -221,8 +259,8 @@ export function createWikiLinkAutocomplete(getNotes, getTags = () => []) {
     const { state, pos } = context;
     const textBefore = state.sliceDoc(Math.max(0, pos - 80), pos);
 
-    // Trigger on hashtags but avoid markdown headings (line start # / ## ...)
-    const tagMatch = /(?:^|[\s(])#([a-zA-Z0-9_-]*)$/.exec(textBefore);
+    // Trigger on hashtags (supports Unicode/Persian & nested `#work/project`), avoiding headings
+    const tagMatch = /(?:^|[\s([{،؛:])#([\p{L}\p{N}_/-]*)$/u.exec(textBefore);
     if (!tagMatch) return null;
 
     const searchText = tagMatch[1] || "";
@@ -238,9 +276,13 @@ export function createWikiLinkAutocomplete(getNotes, getTags = () => []) {
     const uniqueSortedTags = Array.from(new Set(tags.map((t) => t.toLowerCase()))).sort((a, b) =>
       a.localeCompare(b)
     );
+    const normalizedQuery = normalizePersianText(searchText).toLowerCase();
 
     const options = uniqueSortedTags
-      .filter((tag) => !searchText || tag.includes(searchText.toLowerCase()))
+      .filter(
+        (tag) =>
+          !normalizedQuery || normalizePersianText(tag).toLowerCase().includes(normalizedQuery)
+      )
       .slice(0, 20)
       .map((tag) => ({
         label: tag,
@@ -259,7 +301,7 @@ export function createWikiLinkAutocomplete(getNotes, getTags = () => []) {
     return {
       from,
       options,
-      validFor: /^[a-zA-Z0-9_-]*$/,
+      validFor: /^[\p{L}\p{N}_/-]*$/u,
     };
   };
 

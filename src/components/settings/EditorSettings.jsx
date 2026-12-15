@@ -22,11 +22,30 @@ const EditorSettings = () => {
     setIgnorePatterns,
     attachmentFolder,
     setAttachmentFolder,
+    textDirection,
+    setTextDirection,
+    imageLinkStyle,
+    setImageLinkStyle,
+    autoUpdateLinksOnRename,
+    setAutoUpdateLinksOnRename,
+    dailyNotesFolder,
+    dailyNotesFormat,
+    setDailyNotesConfig,
     sidebarDensity,
     setSidebarDensity,
     showSidebarMetadata,
     setShowSidebarMetadata,
   } = useSettingsStore();
+
+  const directionOptions = [
+    { value: "auto", label: "Auto", description: "Per-paragraph BiDi" },
+    { value: "ltr", label: "LTR", description: "Left to right" },
+    { value: "rtl", label: "RTL", description: "Right to left (Farsi)" },
+  ];
+  const selectedDirectionIndex = Math.max(
+    directionOptions.findIndex((option) => option.value === (textDirection || "auto")),
+    0
+  );
 
   const isAutoSave = normalizeSaveMode(saveMode) === "auto";
   const mod = typeof navigator !== "undefined" && navigator.platform.includes("Mac") ? "⌘" : "Ctrl";
@@ -238,6 +257,56 @@ const EditorSettings = () => {
         </div>
       </div>
 
+      {/* Text direction (BiDi / Farsi RTL support) */}
+      <div className="flex items-start justify-between gap-4">
+        <div className="flex-1">
+          <h3 id="text-direction-title" className="text-sm font-semibold text-text-primary mb-1">
+            Text direction
+          </h3>
+          <p
+            id="text-direction-description"
+            className="text-[12.5px] leading-relaxed text-text-muted"
+          >
+            Auto detects Farsi/Persian and English per paragraph while keeping code, math, and
+            frontmatter left-to-right. Override any note individually with{" "}
+            <code className="font-mono text-[11px]">dir: rtl</code> in frontmatter.
+          </p>
+          <div className="mt-3 rounded-card bg-item-hover p-1">
+            <div
+              className="relative grid grid-cols-3 gap-1"
+              role="group"
+              aria-labelledby="text-direction-title"
+              aria-describedby="text-direction-description"
+            >
+              <span
+                className="absolute inset-y-0 w-1/3 rounded-control bg-item-active shadow-[0_0_0_1px_var(--color-border)] transition-[inset-inline-start] duration-200 ease-soft"
+                style={{ insetInlineStart: `${(selectedDirectionIndex * 100) / 3}%` }}
+                aria-hidden="true"
+              />
+              {directionOptions.map((option) => {
+                const isActive = (textDirection || "auto") === option.value;
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    onClick={() => setTextDirection(option.value)}
+                    className={`relative z-10 rounded-control px-2.5 py-2 text-start transition-colors ${
+                      isActive ? "text-text-primary" : "text-text-muted hover:text-text-primary"
+                    }`}
+                    aria-pressed={isActive}
+                  >
+                    <span className="block text-[12.5px] font-semibold">{option.label}</span>
+                    <span className="block truncate text-[11px] text-text-muted">
+                      {option.description}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      </div>
+
       {/* Where pasted images go */}
       <div className="flex items-start justify-between gap-4">
         <div className="flex-1">
@@ -248,8 +317,10 @@ const EditorSettings = () => {
             id="attachment-folder-description"
             className="text-[12.5px] leading-relaxed text-text-muted"
           >
-            Where images you paste or drop into a note are saved, relative to the workspace root.
-            Leave it empty to keep them beside your notes at the top level.
+            Where pasted or dropped images are saved. Use a vault-root folder like{" "}
+            <code className="font-mono text-[11px]">attachments</code>, or Obsidian-style{" "}
+            <code className="font-mono text-[11px]">./</code> /{" "}
+            <code className="font-mono text-[11px]">./assets</code> relative to the current note.
           </p>
           <input
             type="text"
@@ -261,6 +332,83 @@ const EditorSettings = () => {
             aria-describedby="attachment-folder-description"
             className="field mt-3 font-mono text-[12.5px]"
           />
+          <div className="mt-3 flex items-center justify-between gap-4">
+            <span className="text-[12.5px] text-text-muted">Pasted image link syntax</span>
+            <div className="inline-flex rounded-control bg-item-hover p-0.5 text-[12px]">
+              {[
+                { id: "markdown", label: "Markdown ![](…)" },
+                { id: "wikilink", label: "Obsidian ![[…]]" },
+              ].map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setImageLinkStyle(opt.id)}
+                  className={`rounded-control px-2.5 py-1 font-medium transition-colors ${
+                    (imageLinkStyle || "markdown") === opt.id
+                      ? "bg-item-active text-text-primary shadow-[0_0_0_1px_var(--color-border)]"
+                      : "text-text-muted hover:text-text-primary"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Automatically update internal wikilinks on rename */}
+      <div className="flex items-start justify-between gap-4">
+        <div className="flex-1">
+          <h3 className="text-sm font-semibold text-text-primary mb-1">
+            Auto-update wikilinks on rename
+          </h3>
+          <p className="text-[12.5px] leading-relaxed text-text-muted">
+            When you rename a note, automatically rewrite incoming{" "}
+            <code className="font-mono text-[11px]">[[wikilinks]]</code> across the vault (just like
+            Obsidian).
+          </p>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={autoUpdateLinksOnRename !== false}
+          onClick={() => setAutoUpdateLinksOnRename(autoUpdateLinksOnRename === false)}
+          className={`switch shrink-0 mt-0.5 ${autoUpdateLinksOnRename !== false ? "is-on" : ""}`}
+        />
+      </div>
+
+      {/* Daily notes folder & format */}
+      <div className="flex items-start justify-between gap-4">
+        <div className="flex-1">
+          <h3 className="text-sm font-semibold text-text-primary mb-1">Daily notes</h3>
+          <p className="text-[12.5px] leading-relaxed text-text-muted">
+            Folder and filename date format for Daily Notes (imported automatically from Obsidian).
+          </p>
+          <div className="mt-3 grid grid-cols-2 gap-3">
+            <label className="block">
+              <span className="text-[11.5px] text-text-muted">Folder (empty = root)</span>
+              <input
+                type="text"
+                value={dailyNotesFolder || ""}
+                onChange={(event) => setDailyNotesConfig({ dailyNotesFolder: event.target.value })}
+                spellCheck={false}
+                placeholder="Daily Notes"
+                className="field mt-1 font-mono text-[12.5px]"
+              />
+            </label>
+            <label className="block">
+              <span className="text-[11.5px] text-text-muted">Date format</span>
+              <input
+                type="text"
+                value={dailyNotesFormat || "YYYY-MM-DD"}
+                onChange={(event) => setDailyNotesConfig({ dailyNotesFormat: event.target.value })}
+                spellCheck={false}
+                placeholder="YYYY-MM-DD"
+                className="field mt-1 font-mono text-[12.5px]"
+              />
+            </label>
+          </div>
         </div>
       </div>
 
