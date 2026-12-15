@@ -340,7 +340,7 @@ const TitleBar = ({
                         HTML
                       </span>
                     )}
-                    <span className="truncate flex-1" title={note.name}>
+                    <span className="truncate flex-1" title={note.name} dir="auto">
                       {note.name}
                     </span>
 

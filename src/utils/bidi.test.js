@@ -1,5 +1,16 @@
 import { describe, it, expect } from "vitest";
-import { detectBaseDirection, isRTLLine, findIsolateRuns, isolateBidiRuns } from "./bidi";
+import {
+  detectBaseDirection,
+  detectExplicitDirection,
+  detectExplicitMarkdownLineDirection,
+  detectMarkdownLineDirection,
+  stripMarkdownLinePrefix,
+  normalizePersianText,
+  resolvePropertiesDirection,
+  isRTLLine,
+  findIsolateRuns,
+  isolateBidiRuns,
+} from "./bidi";
 
 const runsOf = (text, base) => findIsolateRuns(text, base).map((r) => text.slice(r.start, r.end));
 
@@ -18,6 +29,69 @@ describe("detectBaseDirection", () => {
     expect(detectBaseDirection("123 — !?")).toBe("ltr");
     expect(detectBaseDirection("")).toBe("ltr");
     expect(isRTLLine("123")).toBe(false);
+  });
+
+  it("does not treat Persian digits or punctuation as strong RTL characters", () => {
+    expect(detectBaseDirection("۱۲۳ hello")).toBe("ltr");
+    expect(detectBaseDirection("؟ hello")).toBe("ltr");
+    expect(detectBaseDirection("۱۲۳ سلام")).toBe("rtl");
+  });
+
+  it("falls back to RTL for Persian-only digits/punctuation when no strong chars exist", () => {
+    expect(detectBaseDirection("۱۴۰۴/۰۹/۲۴")).toBe("rtl");
+    expect(detectExplicitDirection("۱۴۰۴/۰۹/۲۴")).toBe("rtl");
+    expect(detectExplicitDirection("")).toBe(null);
+    expect(detectExplicitDirection("123 — !?")).toBe(null);
+  });
+});
+
+describe("detectMarkdownLineDirection & stripMarkdownLinePrefix", () => {
+  it("keeps checked Persian tasks RTL instead of flipping on [x]", () => {
+    expect(stripMarkdownLinePrefix("- [x] کار اول")).toBe("کار اول");
+    expect(detectMarkdownLineDirection("- [x] کار اول")).toBe("rtl");
+    expect(detectMarkdownLineDirection("- [X] کار دوم")).toBe("rtl");
+    expect(detectMarkdownLineDirection("- [-] کار لغو شده")).toBe("rtl");
+    expect(isRTLLine("- [x] کار اول")).toBe(true);
+  });
+
+  it("returns null for neutral prefix-only lines so the editor can inherit direction", () => {
+    expect(detectExplicitMarkdownLineDirection("")).toBe(null);
+    expect(detectExplicitMarkdownLineDirection(">")).toBe(null);
+    expect(detectExplicitMarkdownLineDirection("- ")).toBe(null);
+    expect(detectExplicitMarkdownLineDirection("- [ ] ")).toBe(null);
+    expect(detectExplicitMarkdownLineDirection("## ")).toBe(null);
+    expect(detectExplicitMarkdownLineDirection("۱. ")).toBe("rtl");
+  });
+
+  it("keeps Persian callouts and footnote definitions RTL", () => {
+    expect(detectMarkdownLineDirection("> [!NOTE] نکته مهم")).toBe("rtl");
+    expect(detectMarkdownLineDirection("> [!tip]+ راهنما")).toBe("rtl");
+    expect(detectMarkdownLineDirection("[^note]: توضیح فارسی")).toBe("rtl");
+    expect(detectMarkdownLineDirection("۱. آیتم اول")).toBe("rtl");
+    expect(detectMarkdownLineDirection("> - [x] کار داخل نقل‌قول")).toBe("rtl");
+  });
+
+  it("keeps English tasks and callouts LTR", () => {
+    expect(detectMarkdownLineDirection("- [x] Buy milk")).toBe("ltr");
+    expect(detectMarkdownLineDirection("> [!NOTE] Important detail")).toBe("ltr");
+  });
+});
+
+describe("normalizePersianText", () => {
+  it("normalizes Arabic variants, diacritics, and Persian digits", () => {
+    expect(normalizePersianText("يادداشت كاري ۱۲۳")).toBe("یادداشت کاری 123");
+    expect(normalizePersianText("مَدْرَسَة")).toBe("مدرسه");
+    expect(normalizePersianText("می‌خواهم", { foldZwnj: true })).toBe("می خواهم");
+  });
+});
+
+describe("resolvePropertiesDirection", () => {
+  it("parses dir, direction, and rtl properties", () => {
+    expect(resolvePropertiesDirection({ dir: "rtl" })).toBe("rtl");
+    expect(resolvePropertiesDirection({ direction: "LTR" })).toBe("ltr");
+    expect(resolvePropertiesDirection({ rtl: "true" })).toBe("rtl");
+    expect(resolvePropertiesDirection({ rtl: "false" })).toBe("ltr");
+    expect(resolvePropertiesDirection({})).toBe(null);
   });
 });
 
@@ -78,6 +152,43 @@ describe("findIsolateRuns", () => {
     expect(runsOf("a سلام b خداحافظ c", "ltr")).toEqual(["سلام", "خداحافظ"]);
   });
 
+  it("keeps technical prefixes and suffixes inside LTR isolates in RTL lines", () => {
+    expect(runsOf("مسیر /api/v1 را باز کن", "rtl")).toEqual(["/api/v1"]);
+    expect(runsOf("تابع foo() کار می‌کند", "rtl")).toEqual(["foo()"]);
+    expect(runsOf("فلگ --verbose فعال است", "rtl")).toEqual(["--verbose"]);
+    expect(runsOf("متغیر $HOME و C++ است", "rtl")).toEqual(["$HOME", "C++"]);
+    expect(runsOf("پوشه .obsidian و فایل ./config.json است", "rtl")).toEqual([
+      ".obsidian",
+      "./config.json",
+    ]);
+  });
+
+  it("keeps balanced brackets, generics, calls, quotes, and English links intact in RTL lines", () => {
+    expect(
+      runsOf(
+        'تابع console.log(x) و متد array[0] و نوع Map<string, number> و رشته "hello world" است.',
+        "rtl"
+      )
+    ).toEqual(["console.log(x)", "array[0]", "Map<string, number>", "hello world"]);
+    expect(runsOf("عبارت React (v19) یا fn(a, b) یا useState<boolean>(false) است.", "rtl")).toEqual(
+      ["React (v19)", "fn(a, b)", "useState<boolean>(false)"]
+    );
+    expect(runsOf('فراخوانی foo("bar") و foo(bar()) و don\'t stop در متن', "rtl")).toEqual([
+      'foo("bar")',
+      "foo(bar())",
+      "don't stop",
+    ]);
+    // Outer RTL parentheses around an English token must stay outside the isolate.
+    expect(runsOf("تغییرات مهم (برای مثال API) دارد.", "rtl")).toEqual(["API"]);
+    // Full English markdown links stay as one clean LTR isolate; Persian-labeled links isolate only the URL.
+    expect(
+      runsOf(
+        "این [لینک گوگل](https://google.com/search?q=test) و این [React Docs](https://react.dev/learn) است.",
+        "rtl"
+      )
+    ).toEqual(["https://google.com/search?q=test", "[React Docs](https://react.dev/learn)"]);
+  });
+
   it("returns nothing for single-direction text", () => {
     expect(findIsolateRuns("plain english only", "ltr")).toEqual([]);
     expect(findIsolateRuns("فقط فارسی", "rtl")).toEqual([]);
@@ -113,11 +224,15 @@ describe("isolateBidiRuns", () => {
     expect(root.querySelectorAll("bdi")).toHaveLength(0);
   });
 
-  it("does not wrap a text node that is entirely one run", () => {
-    const root = render('<p dir="auto">hello <strong>سلام</strong> there</p>');
+  it("isolates inline elements whose whole text is an opposite-direction run without extra <bdi>", () => {
+    const root = render('<p dir="auto">hello <strong>سلام</strong> → <strong>خداحافظ</strong></p>');
     isolateBidiRuns(root);
-    // <strong> already isolates it; adding a <bdi> inside would be redundant.
     expect(root.querySelectorAll("bdi")).toHaveLength(0);
+    const strongs = root.querySelectorAll("strong");
+    expect(strongs[0].getAttribute("dir")).toBe("rtl");
+    expect(strongs[0].style.unicodeBidi).toBe("isolate");
+    expect(strongs[1].getAttribute("dir")).toBe("rtl");
+    expect(strongs[1].style.unicodeBidi).toBe("isolate");
   });
 
   it("preserves the full text content of a mixed document", () => {

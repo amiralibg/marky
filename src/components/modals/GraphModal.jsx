@@ -24,7 +24,7 @@ const easeOutCubic = (t) => 1 - Math.pow(1 - t, 3);
 
 const extractWikiLinks = (content) => {
   if (!content) return [];
-  const wikiLinkRegex = /\[\[([^\]]+)\]\]/g;
+  const wikiLinkRegex = /(?<!!)\[\[([^\]]+)\]\]/g;
   const links = [];
   const seen = new Set();
   let match;
@@ -34,7 +34,9 @@ const extractWikiLinks = (content) => {
     if (!inner) continue;
 
     const [targetRaw] = inner.split("|");
-    const target = (targetRaw || "").trim();
+    const raw = (targetRaw || "").trim();
+    const hashIdx = raw.indexOf("#");
+    const target = (hashIdx >= 0 ? raw.slice(0, hashIdx) : raw).trim();
     if (!target) continue;
 
     const normalized = linkTargetKey(target);
@@ -64,10 +66,7 @@ const GraphModal = ({ isOpen, onClose }) => {
       .sort((a, b) => a.name.localeCompare(b.name))
       .map((note) => {
         const linkKey = note.linkKey || linkTargetKey(note.name);
-        const rawLinks =
-          Array.isArray(note.links) && note.links.length > 0
-            ? note.links
-            : extractWikiLinks(note.content);
+        const rawLinks = Array.isArray(note.links) ? note.links : extractWikiLinks(note.content);
         const links = rawLinks
           .map((link) => ({
             ...link,
@@ -79,6 +78,7 @@ const GraphModal = ({ isOpen, onClose }) => {
           id: note.id,
           name: note.name,
           linkKey,
+          aliases: Array.isArray(note.properties?.aliases) ? note.properties.aliases : [],
           links,
           backlinkCount: 0,
         };

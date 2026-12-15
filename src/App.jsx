@@ -11,7 +11,6 @@ import ConfirmDialog from "./components/modals/ConfirmDialog";
 import useNotesStore, { SETTINGS_TAB_ID } from "./store/notesStore";
 import useSettingsStore, { matchesKeymap, normalizeSaveMode } from "./store/settingsStore";
 import useUIStore from "./store/uiStore";
-import { exportWorkspaceAsZip } from "./utils/backup";
 import { checkForAppUpdate } from "./utils/appUpdater";
 import { windowVaultPath } from "./utils/windowVault";
 import { listenForWindow } from "./utils/windowEvents";
@@ -45,6 +44,7 @@ const SearchModal = lazy(() => import("./components/modals/SearchModal"));
 const CommandPalette = lazy(() => import("./components/modals/CommandPalette"));
 const KeymapsModal = lazy(() => import("./components/modals/KeymapsModal"));
 const AttachmentManagerModal = lazy(() => import("./components/modals/AttachmentManagerModal"));
+const ObsidianImportModal = lazy(() => import("./components/modals/ObsidianImportModal"));
 
 const stripMarkdownExtension = (name = "") => name.replace(/\.(md|markdown|txt)$/i, "");
 
@@ -62,18 +62,22 @@ function App() {
   const closeNote = useNotesStore((state) => state.closeNote);
   const currentNoteId = useNotesStore((state) => state.currentNoteId);
   const rootFolderPath = useNotesStore((state) => state.rootFolderPath);
-  const { keymaps, initializeSettings, isRecordingKeymap } = useSettingsStore();
-  const {
-    focusMode,
-    toggleFocusMode,
-    showWorkspaceModal,
-    setShowWorkspaceModal,
-    addNotification,
-    templateRequest,
-    scheduleRequest,
-    clearTemplateRequest,
-    clearScheduleRequest,
-  } = useUIStore();
+  const scheduledNotesCount = useNotesStore((state) => state.scheduledNotes?.length || 0);
+  const keymaps = useSettingsStore((state) => state.keymaps);
+  const initializeSettings = useSettingsStore((state) => state.initializeSettings);
+  const isRecordingKeymap = useSettingsStore((state) => state.isRecordingKeymap);
+  const focusMode = useUIStore((state) => state.focusMode);
+  const toggleFocusMode = useUIStore((state) => state.toggleFocusMode);
+  const showWorkspaceModal = useUIStore((state) => state.showWorkspaceModal);
+  const setShowWorkspaceModal = useUIStore((state) => state.setShowWorkspaceModal);
+  const obsidianImportModal = useUIStore((state) => state.obsidianImportModal);
+  const openObsidianImportModal = useUIStore((state) => state.openObsidianImportModal);
+  const closeObsidianImportModal = useUIStore((state) => state.closeObsidianImportModal);
+  const addNotification = useUIStore((state) => state.addNotification);
+  const templateRequest = useUIStore((state) => state.templateRequest);
+  const scheduleRequest = useUIStore((state) => state.scheduleRequest);
+  const clearTemplateRequest = useUIStore((state) => state.clearTemplateRequest);
+  const clearScheduleRequest = useUIStore((state) => state.clearScheduleRequest);
   const [isResizingSidebar, setIsResizingSidebar] = useState(false);
 
   // Initialize settings (apply accent color) on mount
@@ -149,11 +153,41 @@ function App() {
     } else {
       settingsState.clearActiveWorkspaceSettings();
     }
-    // Images a note embeds are resolved against this index. Rebuilt here rather
-    // than inside the folder load, so a workspace restored from storage on
-    // launch — which never runs a load — gets one too.
-    useNotesStore.getState().refreshAttachmentIndex();
+    // Avoid double attachment scan on cold launch when `refreshRootFromDisk` is already running.
+    if (!useNotesStore.getState().isLoading) {
+      useNotesStore.getState().refreshAttachmentIndex();
+    }
   }, [rootFolderPath]);
+
+  // Non-destructively detect `.obsidian/` when opening a vault for the first time
+  // and offer one-click import of attachment folder, daily notes, and bookmarks.
+  useEffect(() => {
+    if (!rootFolderPath) return;
+    const normalizedPath = rootFolderPath.replace(/\\/g, "/");
+    const dismissed = useSettingsStore.getState().dismissedObsidianVaults || {};
+    if (dismissed[normalizedPath]) return;
+
+    let cancelled = false;
+    import("./utils/obsidianImport")
+      .then(({ inspectObsidianVault }) => inspectObsidianVault(rootFolderPath))
+      .then((res) => {
+        if (cancelled || !res?.isObsidianVault) return;
+        addNotification(
+          "Obsidian vault detected — import attachment settings, daily notes & bookmarks?",
+          "info",
+          10000,
+          {
+            label: "Import settings",
+            onClick: () => openObsidianImportModal(rootFolderPath),
+          }
+        );
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [rootFolderPath, addNotification, openObsidianImportModal]);
 
   // Open top-level modals in response to requests from nested views.
   useEffect(() => {
@@ -489,6 +523,19 @@ function App() {
         case "toggleFocusMode":
           toggleFocusMode();
           break;
+        case "importObsidianVault":
+          openObsidianImportModal(null);
+          break;
+        case "cycleTextDirection": {
+          const settings = useSettingsStore.getState();
+          const order = ["auto", "rtl", "ltr"];
+          const current = settings.textDirection || "auto";
+          const next = order[(order.indexOf(current) + 1) % order.length];
+          settings.setTextDirection(next);
+          const labels = { auto: "Auto (BiDi)", rtl: "RTL (Farsi)", ltr: "LTR" };
+          addNotification(`Text direction: ${labels[next]}`, "info", 1800);
+          break;
+        }
         case "backupWorkspace": {
           const { rootFolderPath, items: storeItems } = useNotesStore.getState();
           const settings = useSettingsStore.getState();
@@ -497,11 +544,14 @@ function App() {
             addNotification("No workspace folder is open", "warning");
             break;
           }
-          exportWorkspaceAsZip(rootFolderPath, storeItems, {
-            themeId: settings.themeId,
-            accentColorId: settings.accentColorId,
-            vimMode: settings.vimMode,
-          })
+          import("./utils/backup")
+            .then(({ exportWorkspaceAsZip }) =>
+              exportWorkspaceAsZip(rootFolderPath, storeItems, {
+                themeId: settings.themeId,
+                accentColorId: settings.accentColorId,
+                vimMode: settings.vimMode,
+              })
+            )
             .then((path) => {
               if (path) addNotification("Workspace backup saved", "success");
             })
@@ -518,6 +568,7 @@ function App() {
     [
       addNotification,
       createDailyNote,
+      openObsidianImportModal,
       selectNote,
       setShowSidebar,
       setShowWorkspaceModal,
@@ -713,11 +764,14 @@ function App() {
           addNotification("No workspace folder is open", "warning");
           return;
         }
-        exportWorkspaceAsZip(rootFolderPath, storeItems, {
-          themeId: settings.themeId,
-          accentColorId: settings.accentColorId,
-          vimMode: settings.vimMode,
-        })
+        import("./utils/backup")
+          .then(({ exportWorkspaceAsZip }) =>
+            exportWorkspaceAsZip(rootFolderPath, storeItems, {
+              themeId: settings.themeId,
+              accentColorId: settings.accentColorId,
+              vimMode: settings.vimMode,
+            })
+          )
           .then((path) => {
             if (path) addNotification("Workspace backup saved", "success");
           })
@@ -818,7 +872,7 @@ function App() {
   }, [openExternalPath]);
 
   useEffect(() => {
-    if (typeof processDueSchedules !== "function") {
+    if (typeof processDueSchedules !== "function" || scheduledNotesCount === 0) {
       return undefined;
     }
 
@@ -845,7 +899,7 @@ function App() {
       isMounted = false;
       clearInterval(interval);
     };
-  }, [processDueSchedules]);
+  }, [processDueSchedules, scheduledNotesCount]);
 
   return (
     <div
@@ -1000,6 +1054,13 @@ function App() {
             isOpen={showCommandPalette}
             onClose={() => setShowCommandPalette(false)}
             onExecuteCommand={handleCommandExecute}
+          />
+        )}
+        {obsidianImportModal.isOpen && (
+          <ObsidianImportModal
+            isOpen={obsidianImportModal.isOpen}
+            detectedVaultPath={obsidianImportModal.detectedVaultPath}
+            onClose={closeObsidianImportModal}
           />
         )}
       </Suspense>

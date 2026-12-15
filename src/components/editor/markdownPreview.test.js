@@ -132,4 +132,62 @@ describe("task lists", () => {
     const html = renderMarkdownPreview("- [x] Done thing\n- [ ] Open thing\n");
     expect(html).toMatch(/type="checkbox"[^>]*> Done thing/);
   });
+
+  it("renders Obsidian custom task statuses", () => {
+    const html = renderMarkdownPreview("- [-] Cancelled\n- [/] In progress\n");
+    expect(html).toContain('data-task-status="-"');
+    expect(html).toContain('data-task-status="/"');
+  });
+});
+
+describe("Obsidian syntax & Farsi BiDi preview", () => {
+  it("renders Obsidian callouts including collapsible and Persian RTL callouts", () => {
+    const html = renderMarkdownPreview("> [!tip]+ نکته مهم\n> محتوای فارسی اینجاست\n");
+    expect(html).toContain('<details class="callout callout-tip"');
+    expect(html).toContain('dir="rtl"');
+    expect(html).toContain(" open>");
+    expect(html).toContain("نکته مهم");
+  });
+
+  it("renders ==highlights== and strips %%comments%%", () => {
+    const html = renderMarkdownPreview("Hello ==important== %%secret note%% world");
+    expect(html).toContain("<mark>important</mark>");
+    expect(html).not.toContain("secret note");
+  });
+
+  it("attaches data-block-id and strips raw ^block-id markers", () => {
+    const html = renderMarkdownPreview("Remember this paragraph ^key-point\n");
+    expect(html).toContain('id="block-key-point"');
+    expect(html).toContain('data-block-id="key-point"');
+    expect(html).not.toContain("^key-point");
+  });
+
+  it("sets dir=rtl on Persian lists and tables while keeping code blocks and inline code LTR", () => {
+    const html = renderMarkdownPreview(
+      "- مورد اول\n- مورد دوم\n\n| نام | نقش |\n| --- | --- |\n| علی | مدیر |\n\nکد `/api/v1` است\n\n```js\nconst x = 'سلام';\n```\n"
+    );
+    expect(html).toContain('<ul dir="rtl">');
+    expect(html).toContain('<table dir="rtl">');
+    expect(html).toContain('<code dir="ltr">/api/v1</code>');
+    expect(html).toContain('<div class="code-block-wrapper" dir="ltr">');
+  });
+
+  it("renders Persian and nested inline tags as clickable pills", () => {
+    const html = renderMarkdownPreview("متن با #یادداشت و #work/project اینجاست");
+    expect(html).toContain('data-tag="یادداشت"');
+    expect(html).toContain('data-tag="work/project"');
+  });
+
+  it("honors explicit textDirection='rtl' on English-initial prose while keeping code strictly LTR", () => {
+    const html = renderMarkdownPreview(
+      "# React Guide\n\nReact یک کتابخانه است با `const x = 1`.\n\n- API اول\n",
+      { textDirection: "rtl" }
+    );
+    expect(html).toContain('dir="rtl">React Guide</h1>');
+    expect(html).toContain(
+      '<p dir="rtl">React یک کتابخانه است با <code dir="ltr">const x = 1</code>.</p>'
+    );
+    expect(html).toContain('<ul dir="rtl">');
+    expect(html).toContain('<li dir="rtl">API اول</li>');
+  });
 });

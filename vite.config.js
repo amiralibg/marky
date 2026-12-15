@@ -21,8 +21,11 @@ const chunkGroups = [
       "@codemirror/lint",
       "@codemirror/search",
       "@lezer",
-      "@replit/codemirror-vim",
     ],
+  },
+  {
+    name: "codemirror-vim",
+    packages: ["@replit/codemirror-vim"],
   },
   {
     name: "codemirror-state",
@@ -39,30 +42,6 @@ const chunkGroups = [
   {
     name: "math-rendering",
     packages: ["katex"],
-  },
-  {
-    name: "mermaid-vendor",
-    packages: [
-      "@braintree/sanitize-url",
-      "dayjs",
-      "dompurify",
-      "khroma",
-      "stylis",
-      "ts-dedent",
-      "uuid",
-    ],
-  },
-  {
-    name: "mermaid-parser",
-    packages: ["@mermaid-js/parser"],
-  },
-  {
-    name: "mermaid-drawing",
-    packages: ["@iconify/utils", "roughjs"],
-  },
-  {
-    name: "lodash",
-    packages: ["lodash-es"],
   },
   {
     name: "tauri",

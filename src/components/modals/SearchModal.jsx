@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useMemo } from "react";
 import EmptyState from "../ui/EmptyState";
 import Fuse from "fuse.js";
 import { documentText } from "../../utils/documentText";
+import { normalizePersianText } from "../../utils/bidi";
 import { isHtmlDocument } from "../../utils/documentKind";
 import useNotesStore from "../../store/notesStore";
 import useModalAccessibility from "../../hooks/useModalAccessibility";
@@ -223,27 +224,44 @@ const SearchModal = ({ isOpen, onClose, onSelectResult }) => {
   const resultsListboxId = "search-results-listbox";
   const activeResultId = searchResults.length > 0 ? `search-result-${selectedIndex}` : undefined;
 
-  const { items, selectNote } = useNotesStore();
+  const items = useNotesStore((state) => state.items);
+  const selectNote = useNotesStore((state) => state.selectNote);
   useModalAccessibility(isOpen, dialogRef, searchInputRef);
 
   const notes = useMemo(() => items.filter((item) => item.type === "note"), [items]);
   const normalizedNotes = useMemo(
     () =>
-      notes.map((note) => ({
-        ...note,
-        // Search reads an HTML document's visible text: what the page says,
-        // not its tags, scripts and styles. Matches and previews index into
-        // this text, so they line up with what is shown.
-        content: documentText(note),
-        tagsText: Array.isArray(note.tags) ? note.tags.join(" ") : "",
-      })),
+      notes.map((note) => {
+        const content = documentText(note);
+        const aliasesText = Array.isArray(note.properties?.aliases)
+          ? note.properties.aliases.join(" ")
+          : "";
+        return {
+          ...note,
+          // Search reads an HTML document's visible text: what the page says,
+          // not its tags, scripts and styles. Matches and previews index into
+          // this text, so they line up with what is shown.
+          content,
+          aliasesText,
+          normalizedName: normalizePersianText(note.name || ""),
+          normalizedContent: normalizePersianText(content),
+          tagsText: Array.isArray(note.tags) ? note.tags.join(" ") : "",
+        };
+      }),
     [notes]
   );
 
   const enabledScopes = useMemo(() => {
     const scopes = [];
-    if (searchOptions.title) scopes.push({ name: "name", weight: 2 });
-    if (searchOptions.content) scopes.push({ name: "content", weight: 1 });
+    if (searchOptions.title) {
+      scopes.push({ name: "name", weight: 2 });
+      scopes.push({ name: "normalizedName", weight: 1.8 });
+      scopes.push({ name: "aliasesText", weight: 1.6 });
+    }
+    if (searchOptions.content) {
+      scopes.push({ name: "content", weight: 1 });
+      scopes.push({ name: "normalizedContent", weight: 0.9 });
+    }
     if (searchOptions.tags) scopes.push({ name: "tagsText", weight: 1.1 });
     if (searchOptions.path) scopes.push({ name: "filePath", weight: 0.9 });
     return scopes;
@@ -258,7 +276,7 @@ const SearchModal = ({ isOpen, onClose, onSelectResult }) => {
       threshold: 0.4,
       ignoreLocation: true,
       minMatchCharLength: 2,
-      findAllMatches: true,
+      findAllMatches: false,
       isCaseSensitive: searchOptions.caseSensitive,
     });
   }, [normalizedNotes, enabledScopes, searchOptions.caseSensitive]);
@@ -268,57 +286,68 @@ const SearchModal = ({ isOpen, onClose, onSelectResult }) => {
       setSearchResults([]);
       setSelectedIndex(0);
       setSearchError("");
-      return;
+      return undefined;
     }
 
     if (enabledScopes.length === 0) {
       setSearchResults([]);
       setSearchError("Enable at least one search scope (Title, Content, Tags, or Path).");
       setSelectedIndex(0);
-      return;
+      return undefined;
     }
 
-    setSearchError("");
+    const runSearch = () => {
+      setSearchError("");
 
-    if (searchOptions.regex || searchOptions.exact) {
-      try {
-        const manualResults = normalizedNotes
-          .map((note) => {
-            const matches = buildManualMatches(note, searchQuery, searchOptions);
-            return matches.length > 0 ? { item: note, matches, score: undefined } : null;
-          })
-          .filter(Boolean)
-          .sort((a, b) => {
-            const aName = a.matches.some((m) => m.key === "name") ? 0 : 1;
-            const bName = b.matches.some((m) => m.key === "name") ? 0 : 1;
-            if (aName !== bName) return aName - bName;
+      if (searchOptions.regex || searchOptions.exact) {
+        try {
+          const manualResults = normalizedNotes
+            .map((note) => {
+              const matches = buildManualMatches(note, searchQuery, searchOptions);
+              return matches.length > 0 ? { item: note, matches, score: undefined } : null;
+            })
+            .filter(Boolean)
+            .sort((a, b) => {
+              const aName = a.matches.some((m) => m.key === "name") ? 0 : 1;
+              const bName = b.matches.some((m) => m.key === "name") ? 0 : 1;
+              if (aName !== bName) return aName - bName;
 
-            const aContent = a.matches.some((m) => m.key === "content") ? 0 : 1;
-            const bContent = b.matches.some((m) => m.key === "content") ? 0 : 1;
-            if (aContent !== bContent) return aContent - bContent;
+              const aContent = a.matches.some((m) => m.key === "content") ? 0 : 1;
+              const bContent = b.matches.some((m) => m.key === "content") ? 0 : 1;
+              if (aContent !== bContent) return aContent - bContent;
 
-            return (a.item.name || "").localeCompare(b.item.name || "");
-          })
-          .slice(0, 20);
+              return (a.item.name || "").localeCompare(b.item.name || "");
+            })
+            .slice(0, 20);
 
-        setSearchResults(manualResults);
-        setSelectedIndex(0);
-      } catch (error) {
-        setSearchResults([]);
-        setSearchError(error.message || "Invalid search query");
+          setSearchResults(manualResults);
+          setSelectedIndex(0);
+        } catch (error) {
+          setSearchResults([]);
+          setSearchError(error.message || "Invalid search query");
+        }
+        return;
       }
-      return;
-    }
 
-    if (!fuse) {
-      setSearchResults([]);
+      if (!fuse) {
+        setSearchResults([]);
+        setSelectedIndex(0);
+        return;
+      }
+
+      const normalizedQuery = normalizePersianText(searchQuery);
+      const results = fuse.search(normalizedQuery).slice(0, 20);
+      setSearchResults(results);
       setSelectedIndex(0);
-      return;
-    }
+    };
 
-    const results = fuse.search(searchQuery).slice(0, 20);
-    setSearchResults(results);
-    setSelectedIndex(0);
+    // Debounce on larger vaults so rapid typing never freezes the UI
+    if (normalizedNotes.length > 150) {
+      const timer = setTimeout(runSearch, 120);
+      return () => clearTimeout(timer);
+    }
+    runSearch();
+    return undefined;
   }, [searchQuery, enabledScopes, normalizedNotes, searchOptions, fuse]);
 
   useEffect(() => {

@@ -3,6 +3,7 @@ import { writeFile } from "@tauri-apps/plugin-fs";
 import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
 import { marked } from "marked";
 import { withRawMediaSrc } from "./attachments";
+import { detectBaseDirection } from "./bidi";
 
 const PAGE_SIZE = { width: 595.28, height: 841.89 };
 const PAGE_MARGIN = 50;
@@ -110,8 +111,9 @@ export const buildStandaloneHtml = (noteName, markdownContent, markedParser = ma
   // Rendered with the author's own image paths, not the app's `asset://` URLs —
   // those resolve to nothing once the file is outside Marky's webview.
   const htmlContent = withRawMediaSrc(() => markedParser(markdownContent || ""));
+  const baseDir = detectBaseDirection(markdownContent || noteName || "");
   return `<!DOCTYPE html>
-<html lang="en">
+<html lang="${baseDir === "rtl" ? "fa" : "en"}" dir="auto">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -119,19 +121,21 @@ export const buildStandaloneHtml = (noteName, markdownContent, markedParser = ma
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body {
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Helvetica', 'Arial', sans-serif;
-      line-height: 1.6;
+      font-family: 'Vazirmatn', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Geeza Pro', 'Tahoma', 'Roboto', 'Helvetica', 'Arial', sans-serif;
+      line-height: 1.7;
       color: #1e1e1e;
       max-width: 800px;
       margin: 0 auto;
       padding: 40px 20px;
       background: #ffffff;
     }
+    :dir(rtl) { letter-spacing: 0; }
+    bdi { unicode-bidi: isolate; }
     h1, h2, h3, h4, h5, h6 {
       margin-top: 24px;
       margin-bottom: 16px;
       font-weight: 600;
-      line-height: 1.25;
+      line-height: 1.35;
       color: #1a1a1a;
     }
     h1 { font-size: 2em; border-bottom: 1px solid #eaecef; padding-bottom: 0.3em; }
@@ -142,6 +146,8 @@ export const buildStandaloneHtml = (noteName, markdownContent, markedParser = ma
     a { color: #0969da; text-decoration: none; }
     a:hover { text-decoration: underline; }
     code {
+      direction: ltr;
+      unicode-bidi: isolate;
       background-color: rgba(175, 184, 193, 0.2);
       padding: 0.2em 0.4em;
       border-radius: 6px;
@@ -149,6 +155,8 @@ export const buildStandaloneHtml = (noteName, markdownContent, markedParser = ma
       font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
     }
     pre {
+      direction: ltr;
+      text-align: left;
       background-color: #f6f8fa;
       border-radius: 6px;
       padding: 16px;
@@ -161,12 +169,12 @@ export const buildStandaloneHtml = (noteName, markdownContent, markedParser = ma
       font-size: 100%;
     }
     blockquote {
-      border-left: 4px solid #d0d7de;
-      padding-left: 16px;
+      border-inline-start: 4px solid #d0d7de;
+      padding-inline-start: 16px;
       color: #656d76;
       margin-bottom: 16px;
     }
-    ul, ol { margin-bottom: 16px; padding-left: 2em; }
+    ul, ol { margin-bottom: 16px; padding-inline-start: 2em; }
     li { margin-bottom: 4px; }
     table {
       border-collapse: collapse;
@@ -176,6 +184,7 @@ export const buildStandaloneHtml = (noteName, markdownContent, markedParser = ma
     table th, table td {
       border: 1px solid #d0d7de;
       padding: 6px 13px;
+      text-align: start;
     }
     table th {
       background-color: #f6f8fa;
@@ -193,17 +202,64 @@ export const buildStandaloneHtml = (noteName, markdownContent, markedParser = ma
       height: auto;
     }
     input[type="checkbox"] {
-      margin-right: 0.5em;
+      margin-inline-end: 0.5em;
+    }
+    mark {
+      background-color: rgba(250, 204, 21, 0.35);
+      padding: 0.05em 0.2em;
+      border-radius: 3px;
+    }
+    @media print {
+      body { padding: 0; max-width: none; }
+      @page { margin: 18mm; }
     }
   </style>
 </head>
-<body>
+<body dir="${baseDir}">
   ${htmlContent}
 </body>
 </html>`;
 };
 
-export const exportMarkdownToPdf = async (noteName, markdownContent) => {
+const HAS_NON_WINANSI = /[^\t\n\r\u0020-\u00FF]/;
+
+const printHtmlAsPdf = (html) =>
+  new Promise((resolve) => {
+    const iframe = document.createElement("iframe");
+    iframe.style.position = "fixed";
+    iframe.style.width = "0";
+    iframe.style.height = "0";
+    iframe.style.border = "0";
+    iframe.style.visibility = "hidden";
+    document.body.appendChild(iframe);
+
+    const cleanup = () => {
+      setTimeout(() => iframe.remove(), 250);
+    };
+
+    iframe.onload = () => {
+      try {
+        iframe.contentWindow?.focus();
+        iframe.contentWindow?.print();
+      } finally {
+        cleanup();
+        resolve({ printed: true });
+      }
+    };
+    iframe.srcdoc = html;
+  });
+
+export const exportMarkdownToPdf = async (noteName, markdownContent, markedParser = marked) => {
+  // Standard pdf-lib Helvetica/Courier fonts only encode WinAnsi (Latin-1) and
+  // cannot shape Persian/Arabic cursive text. Route non-Latin notes through
+  // the native WebView print-to-PDF pipeline so RTL shaping and BiDi are exact.
+  if (HAS_NON_WINANSI.test(`${noteName || ""}\n${markdownContent || ""}`)) {
+    if (typeof document !== "undefined") {
+      const html = buildStandaloneHtml(noteName, markdownContent, markedParser);
+      return printHtmlAsPdf(html);
+    }
+  }
+
   const pdfDoc = await PDFDocument.create();
   const regularFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
   const boldFont = await pdfDoc.embedFont(StandardFonts.HelveticaBold);

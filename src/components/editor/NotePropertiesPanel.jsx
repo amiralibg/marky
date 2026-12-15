@@ -5,7 +5,7 @@ const joinList = (value) => (Array.isArray(value) ? value.join(", ") : "");
 
 const splitList = (value) =>
   (value || "")
-    .split(",")
+    .split(/[,،]/)
     .map((item) => item.trim())
     .filter(Boolean);
 
@@ -103,6 +103,7 @@ const NotePropertiesPanel = ({ markdown, onApply, onClose }) => {
             <span className="text-xs font-medium text-text-secondary">{field.label}</span>
             <input
               id={field.id}
+              dir="auto"
               value={field.value}
               onChange={(event) => field.onChange(event.target.value)}
               onKeyDown={(event) => {

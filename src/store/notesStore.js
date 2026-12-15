@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { persist, createJSONStorage } from "zustand/middleware";
 import {
   readMarkdownFile,
   createFolderOnDisk,
@@ -15,7 +15,7 @@ import { setAttachmentIndex } from "../utils/attachments";
 import { resolveTemplateById } from "../data/templates";
 import { addMinutes, calculateNextRun } from "../utils/schedule";
 import { buildDailyNoteContent, formatDailyNoteTitle } from "../utils/dailyNotes";
-import { getNoteProperties } from "../utils/frontmatter";
+import { getNoteProperties, mergeNoteProperties } from "../utils/frontmatter";
 import useSettingsStore, { parseIgnorePatterns, normalizeSaveMode } from "./settingsStore";
 import { folderNameOf, notesStorageKey, windowVaultPath } from "../utils/windowVault";
 import {
@@ -124,27 +124,27 @@ export const buildHtmlDocumentTemplate = (title) => {
 
 const stripCodeBlocks = (content) => {
   if (!content) return "";
-  // Remove fenced code blocks
+  // Remove fenced code blocks, inline code, and Obsidian %%comments%%
   let stripped = content.replace(/```[\s\S]*?```/g, "");
-  // Remove inline code
   stripped = stripped.replace(/`[^`\n]+`/g, "");
+  stripped = stripped.replace(/%%[\s\S]*?%%/g, "");
   return stripped;
 };
+
+// Unicode- and nested-tag aware hashtag extraction (supports `#یادداشت` and `#work/project`)
+const INLINE_TAG_EXTRACT_RE = /(?:^|[\s([{،؛:])#([\p{L}\p{N}_/-]*\p{L}[\p{L}\p{N}_/-]*)/gu;
 
 // Extract hashtags from markdown content
 const extractTags = (content) => {
   if (!content) return [];
   const cleanContent = stripCodeBlocks(content);
-  // Match #word (but not ##heading or ###heading)
-  // Must be preceded by space, newline, or start of string
-  // Must be followed by space, punctuation, or end of string
-  const tagRegex = /(?:^|[\s])#([a-zA-Z0-9_-]+)(?=[\s.,;!?)]|$)/g;
   const tags = new Set();
+  INLINE_TAG_EXTRACT_RE.lastIndex = 0;
   let match;
 
-  while ((match = tagRegex.exec(cleanContent)) !== null) {
-    const tag = match[1].toLowerCase();
-    tags.add(tag);
+  while ((match = INLINE_TAG_EXTRACT_RE.exec(cleanContent)) !== null) {
+    const tag = normalizeTagValue(match[1]);
+    if (tag) tags.add(tag);
   }
 
   getNoteProperties(content).tags.forEach((tag) => {
@@ -156,13 +156,14 @@ const extractTags = (content) => {
 };
 
 const normalizeTagValue = (value) => {
-  const cleaned = (value || "")
+  const cleaned = String(value || "")
     .trim()
     .replace(/^#+/, "")
     .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/[^\p{L}\p{N}_/-]+/gu, "-")
+    .replace(/\/+/g, "/")
     .replace(/-+/g, "-")
-    .replace(/^[-_]+|[-_]+$/g, "");
+    .replace(/^[-_/]+|[-_/]+$/g, "");
   return cleaned;
 };
 
@@ -171,11 +172,11 @@ const replaceTagInContent = (content, sourceTag, targetTag = null) => {
 
   const normalizedSource = normalizeTagValue(sourceTag);
   const normalizedTarget = targetTag ? normalizeTagValue(targetTag) : null;
-  const tagRegex = /(^|[\s])#([a-zA-Z0-9_-]+)(?=[\s.,;!?)]|$)/gm;
+  const tagRegex = /(^|[\s([{،؛:])#([\p{L}\p{N}_/-]*\p{L}[\p{L}\p{N}_/-]*)/gmu;
 
   let changed = false;
-  const next = content.replace(tagRegex, (full, prefix, tagName) => {
-    if ((tagName || "").toLowerCase() !== normalizedSource) {
+  let next = content.replace(tagRegex, (full, prefix, tagName) => {
+    if (normalizeTagValue(tagName) !== normalizedSource) {
       return full;
     }
 
@@ -187,18 +188,44 @@ const replaceTagInContent = (content, sourceTag, targetTag = null) => {
     return `${prefix}#${normalizedTarget}`;
   });
 
+  // Also update YAML frontmatter `tags:` list if it contains sourceTag
+  const props = getNoteProperties(next);
+  if (props.hasFrontmatter && props.tags.some((t) => normalizeTagValue(t) === normalizedSource)) {
+    const nextFmTags = [];
+    const seen = new Set();
+    for (const t of props.tags) {
+      const norm = normalizeTagValue(t);
+      const mapped = norm === normalizedSource ? normalizedTarget : t;
+      if (mapped && !seen.has(normalizeTagValue(mapped))) {
+        seen.add(normalizeTagValue(mapped));
+        nextFmTags.push(mapped);
+      }
+    }
+    next = mergeNoteProperties(next, { tags: nextFmTags });
+    changed = true;
+  }
+
   if (!changed) return content;
   return next;
 };
 
 const normalizeLinkTarget = (value) => (value ? value.trim().toLowerCase() : "");
-const buildNoteLinkKey = (name) => normalizeLinkTarget(stripExtension(name || ""));
+const stripWikiFragment = (value = "") => {
+  const hashIdx = value.indexOf("#");
+  return (hashIdx >= 0 ? value.slice(0, hashIdx) : value).trim();
+};
+const buildNoteLinkKey = (name) => {
+  const withoutHash = stripWikiFragment(String(name || ""));
+  if (!withoutHash) return "";
+  return normalizeLinkTarget(stripExtension(withoutHash).replace(/\\/g, "/").replace(/^\/+/, ""));
+};
 
 const extractWikiLinks = (content) => {
   if (!content) return [];
 
   const cleanContent = stripCodeBlocks(content);
-  const wikiLinkRegex = /\[\[([^\]]+)\]\]/g;
+  // Skip `![[...]]` embeds so embedded images/files are never counted as broken wikilinks.
+  const wikiLinkRegex = /(?<!!)\[\[([^\]]+)\]\]/g;
   const links = [];
   const seen = new Set();
   let match;
@@ -207,15 +234,20 @@ const extractWikiLinks = (content) => {
     const inner = match[1].trim();
     if (!inner) continue;
 
-    const [targetRaw, aliasRaw] = inner.split("|");
-    const rawTarget = (targetRaw || "").trim();
-    const target = stripExtension(rawTarget);
+    const pipeIdx = inner.indexOf("|");
+    const targetRaw = (pipeIdx >= 0 ? inner.slice(0, pipeIdx) : inner).trim();
+    const aliasRaw = pipeIdx >= 0 ? inner.slice(pipeIdx + 1).trim() : "";
+    const withoutFragment = stripWikiFragment(targetRaw);
+    // Local heading/block links (`[[#Heading]]`, `[[#^block]]`) stay within the current note.
+    if (!withoutFragment) continue;
+
+    const target = stripExtension(withoutFragment);
     if (!target) continue;
 
     const key = buildNoteLinkKey(target);
     // `[[Q3 report.html]]` asks for the HTML document even when a note shares
     // its name; a bare `[[Q3 report]]` prefers the note (see resolveLink).
-    const kind = isHtmlPath(rawTarget) ? "html" : null;
+    const kind = isHtmlPath(withoutFragment) ? "html" : null;
     const seenKey = `${key}\u0000${kind || ""}`;
     if (!key || seen.has(seenKey)) continue;
 
@@ -223,7 +255,7 @@ const extractWikiLinks = (content) => {
     links.push({
       key,
       target,
-      alias: aliasRaw ? aliasRaw.trim() : null,
+      alias: aliasRaw || null,
       ...(kind ? { kind } : {}),
     });
   }
@@ -295,23 +327,142 @@ const collectAncestorIds = (itemId, items) => {
   return result;
 };
 
+const vaultIndexCache = new WeakMap();
+
+const registerIndexKey = (index, key, kind, item, overwrite = false) => {
+  if (!key) return;
+  const entry = index.get(key) || { markdown: null, html: null };
+  if (overwrite || !entry[kind]) {
+    entry[kind] = item;
+  }
+  index.set(key, entry);
+};
+
+/**
+ * Memoized O(N) vault index built ONCE per `items` array reference.
+ * Gives O(1) lookups for:
+ * - `itemById`
+ * - `childrenByParentId`
+ * - `linkIndex` (bare name, vault-relative paths & suffixes, frontmatter aliases)
+ * - `backlinksById` and `backlinkCountById`
+ */
+export const getVaultIndexes = (items, rootFolderPath = null) => {
+  if (!Array.isArray(items)) {
+    return {
+      itemById: new Map(),
+      childrenByParentId: new Map(),
+      linkIndex: new Map(),
+      backlinksById: new Map(),
+      backlinkCountById: new Map(),
+    };
+  }
+  const cached = vaultIndexCache.get(items);
+  if (cached && cached.rootFolderPath === rootFolderPath) {
+    return cached.indexes;
+  }
+
+  const itemById = new Map();
+  const childrenByParentId = new Map();
+  const linkIndex = new Map();
+  const normalizedRoot = rootFolderPath ? normalizePath(rootFolderPath).toLowerCase() : "";
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    itemById.set(item.id, item);
+
+    const pKey = item.parentId ?? null;
+    let children = childrenByParentId.get(pKey);
+    if (!children) {
+      children = [];
+      childrenByParentId.set(pKey, children);
+    }
+    children.push(item);
+
+    if (item.type !== "note") continue;
+    const kind = documentKindOf(item) === "html" ? "html" : "markdown";
+
+    // 1. Bare note name key
+    const bareKey = item.linkKey || buildNoteLinkKey(item.name);
+    registerIndexKey(linkIndex, bareKey, kind, item);
+
+    // 2. Relative vault path & suffix subpaths (supports Obsidian `[[Folder/Sub/Note]]`)
+    if (item.filePath) {
+      const normFile = normalizePath(item.filePath);
+      const normLower = normFile.toLowerCase();
+      let rel = normFile;
+      if (normalizedRoot && normLower.startsWith(`${normalizedRoot}/`)) {
+        rel = normFile.slice(normalizedRoot.length + 1);
+      }
+      const relNoExt = stripExtension(rel).toLowerCase();
+      if (relNoExt && relNoExt !== bareKey) {
+        registerIndexKey(linkIndex, relNoExt, kind, item);
+        // Also index suffix subpaths (`sub/note` for `a/b/sub/note`)
+        const parts = relNoExt.split("/");
+        for (let s = 1; s < parts.length - 1; s++) {
+          registerIndexKey(linkIndex, parts.slice(s).join("/"), kind, item);
+        }
+      }
+    }
+  }
+
+  // 3. Frontmatter aliases (registered after primary names so real note names take precedence)
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item.type !== "note") continue;
+    const aliases = item.properties?.aliases;
+    if (!Array.isArray(aliases) || aliases.length === 0) continue;
+    const kind = documentKindOf(item) === "html" ? "html" : "markdown";
+    for (let a = 0; a < aliases.length; a++) {
+      const aliasKey = buildNoteLinkKey(aliases[a]);
+      if (aliasKey) {
+        registerIndexKey(linkIndex, aliasKey, kind, item, false);
+      }
+    }
+  }
+
+  // 4. Precompute backlinks for every note in one O(N) pass (fixes O(V*N) in sidebar TreeItem!)
+  const backlinksById = new Map();
+  const backlinkCountById = new Map();
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item.type !== "note") continue;
+    const links = Array.isArray(item.links) ? item.links : extractWikiLinks(item.content);
+    if (!links || links.length === 0) continue;
+    const seenTargets = new Set();
+    for (let j = 0; j < links.length; j++) {
+      const target = resolveLink(linkIndex, links[j]);
+      if (!target || target.id === item.id || seenTargets.has(target.id)) continue;
+      seenTargets.add(target.id);
+      let list = backlinksById.get(target.id);
+      if (!list) {
+        list = [];
+        backlinksById.set(target.id, list);
+      }
+      list.push(item);
+    }
+  }
+  for (const [id, list] of backlinksById.entries()) {
+    list.sort((a, b) => a.name.localeCompare(b.name));
+    backlinkCountById.set(id, list.length);
+  }
+
+  const indexes = {
+    itemById,
+    childrenByParentId,
+    linkIndex,
+    backlinksById,
+    backlinkCountById,
+  };
+  vaultIndexCache.set(items, { rootFolderPath, indexes });
+  return indexes;
+};
+
 /**
  * key → { markdown, html }: the note and the HTML document a wiki link key
  * can name. First item of each kind wins, matching the old first-match rule.
  */
-const buildLinkIndex = (items) => {
-  const index = new Map();
-  for (const item of items) {
-    if (item.type !== "note") continue;
-    const key = item.linkKey || buildNoteLinkKey(item.name);
-    if (!key) continue;
-    const entry = index.get(key) || { markdown: null, html: null };
-    const kind = documentKindOf(item) === "html" ? "html" : "markdown";
-    if (!entry[kind]) entry[kind] = item;
-    index.set(key, entry);
-  }
-  return index;
-};
+const buildLinkIndex = (items, rootFolderPath = null) =>
+  getVaultIndexes(items, rootFolderPath).linkIndex;
 
 /**
  * What a link resolves to. `[[X.html]]` only ever names an HTML document; a
@@ -324,6 +475,42 @@ const resolveLink = (index, link) => {
   if (link.kind === "html") return entry.html;
   return entry.markdown || entry.html;
 };
+
+/** Rewrite incoming `[[oldName...]]` wikilinks to `[[newName...]]` in markdown content. */
+const rewriteWikiLinkTargetInContent = (content, oldName, newName) => {
+  if (!content || !oldName || !newName) return content;
+  const oldLower = buildNoteLinkKey(oldName);
+  if (!oldLower || oldLower === buildNoteLinkKey(newName)) return content;
+
+  let changed = false;
+  const next = content.replace(/(?<!!)\[\[([^\]]+)\]\]/g, (full, inner) => {
+    const pipeIdx = inner.indexOf("|");
+    const targetRaw = pipeIdx >= 0 ? inner.slice(0, pipeIdx) : inner;
+    const aliasPart = pipeIdx >= 0 ? inner.slice(pipeIdx) : "";
+    const hashIdx = targetRaw.indexOf("#");
+    const notePart = (hashIdx >= 0 ? targetRaw.slice(0, hashIdx) : targetRaw).trim();
+    const fragPart = hashIdx >= 0 ? targetRaw.slice(hashIdx) : "";
+
+    const noteLower = buildNoteLinkKey(notePart);
+    if (noteLower === oldLower) {
+      changed = true;
+      return `[[${newName}${fragPart}${aliasPart}]]`;
+    }
+    // Path-qualified link ending in `/oldName`
+    if (notePart.includes("/")) {
+      const lastSlash = notePart.lastIndexOf("/");
+      const leaf = notePart.slice(lastSlash + 1);
+      if (buildNoteLinkKey(leaf) === oldLower) {
+        changed = true;
+        return `[[${notePart.slice(0, lastSlash + 1)}${newName}${fragPart}${aliasPart}]]`;
+      }
+    }
+    return full;
+  });
+  return changed ? next : content;
+};
+
+let lastDeletedClearTimer = null;
 
 const createNameReservationSet = (names) => {
   const result = new Set();
@@ -1062,33 +1249,68 @@ const useNotesStore = create(
           focusPath: newPath,
         });
 
-        get().revealItem(buildId("note", newPath), { rename: true });
+        const noteId = buildId("note", newPath);
+        get().revealItem(noteId, { rename: true });
 
-        try {
-          const content = await readMarkdownFile(newPath);
-          set((current) => ({
-            items: current.items.map((item) =>
-              item.filePath === newPath ? ensureNoteMetadata({ ...item, content }) : item
-            ),
-          }));
-        } catch (error) {
-          console.error("Failed to read new note content:", error);
+        const refreshedItem = get().items.find((item) => item.filePath === newPath);
+        if (!refreshedItem || typeof refreshedItem.content !== "string") {
+          try {
+            const content = await readMarkdownFile(newPath);
+            set((current) => ({
+              items: current.items.map((item) =>
+                item.filePath === newPath ? ensureNoteMetadata({ ...item, content }) : item
+              ),
+            }));
+          } catch (error) {
+            console.error("Failed to read new note content:", error);
+          }
         }
 
-        const noteId = buildId("note", newPath);
         set({ currentNoteId: noteId });
         return noteId;
       },
 
       createDailyNote: async (date = new Date(), parentId = null) => {
-        const title = formatDailyNoteTitle(date);
+        const settings = useSettingsStore.getState();
+        const format = settings.dailyNotesFormat || "YYYY-MM-DD";
+        const folderSetting = (settings.dailyNotesFolder || "")
+          .trim()
+          .replace(/^[/\\]+|[/\\]+$/g, "");
+        const title = formatDailyNoteTitle(date, format);
         const existing = get().findNoteByLinkTarget(title);
         if (existing) {
           get().selectNote(existing.id);
           return existing.id;
         }
 
-        return get().createNote(parentId, buildDailyNoteContent(date), title);
+        let targetParentId = parentId;
+        if (!targetParentId && folderSetting && get().rootFolderPath) {
+          const normalizedRoot = normalizePath(get().rootFolderPath);
+          const wantedPath = `${normalizedRoot}/${folderSetting.replace(/\\/g, "/")}`.toLowerCase();
+          const folderItem = get().items.find(
+            (i) =>
+              i.type === "folder" && normalizePath(i.filePath || "").toLowerCase() === wantedPath
+          );
+          if (folderItem) {
+            targetParentId = folderItem.id;
+          } else {
+            try {
+              const createdFolderPath = await createFolderOnDisk(
+                get().rootFolderPath,
+                folderSetting.replace(/\\/g, "/")
+              );
+              await get().refreshRootFromDisk({
+                ensureExpandedPath: createdFolderPath,
+                silent: true,
+              });
+              targetParentId = buildId("folder", createdFolderPath);
+            } catch {
+              // Fall back to workspace root if nested creation fails
+            }
+          }
+        }
+
+        return get().createNote(targetParentId, buildDailyNoteContent(date), title);
       },
 
       /**
@@ -1455,23 +1677,52 @@ const useNotesStore = create(
           }
 
           const parentPath = resolveFolderPath(item.parentId, state.items, state.rootFolderPath);
+          const oldNoteName = item.name;
+          const newNoteName = stripExtension(fileName);
+          const shouldRewriteLinks =
+            useSettingsStore.getState().autoUpdateLinksOnRename !== false &&
+            buildNoteLinkKey(oldNoteName) !== buildNoteLinkKey(newNoteName);
+          const linkingNotes = shouldRewriteLinks ? get().getBacklinks(itemId) : [];
 
           const newPath = await renameEntryOnDisk(item.filePath, fileName);
+
+          // Rewrite incoming `[[oldName]]` wikilinks across referencing notes (Obsidian parity)
+          if (linkingNotes.length > 0) {
+            for (const sourceNote of linkingNotes) {
+              if (!sourceNote.filePath || typeof sourceNote.content !== "string") continue;
+              const rewritten = rewriteWikiLinkTargetInContent(
+                sourceNote.content,
+                oldNoteName,
+                newNoteName
+              );
+              if (rewritten !== sourceNote.content) {
+                try {
+                  cancelPendingNoteWrite(sourceNote.filePath);
+                  await writeMarkdownFileOnDisk(sourceNote.filePath, rewritten);
+                } catch (err) {
+                  console.error(`Failed to update wikilinks in ${sourceNote.name}:`, err);
+                }
+              }
+            }
+          }
 
           await get().refreshRootFromDisk({
             ensureExpandedPath: parentPath,
             focusPath: newPath,
           });
 
-          try {
-            const content = await readMarkdownFile(newPath);
-            set((current) => ({
-              items: current.items.map((entry) =>
-                entry.filePath === newPath ? { ...entry, content } : entry
-              ),
-            }));
-          } catch (error) {
-            console.error("Failed to load renamed note:", error);
+          const refreshedRenamed = get().items.find((entry) => entry.filePath === newPath);
+          if (!refreshedRenamed || typeof refreshedRenamed.content !== "string") {
+            try {
+              const content = await readMarkdownFile(newPath);
+              set((current) => ({
+                items: current.items.map((entry) =>
+                  entry.filePath === newPath ? { ...entry, content } : entry
+                ),
+              }));
+            } catch (error) {
+              console.error("Failed to load renamed note:", error);
+            }
           }
 
           set({ currentNoteId: buildId("note", newPath) });
@@ -1568,6 +1819,11 @@ const useNotesStore = create(
 
         if (snapshotItems.length > 0) {
           set({ lastDeletedSnapshot: snapshotItems });
+          if (lastDeletedClearTimer) clearTimeout(lastDeletedClearTimer);
+          lastDeletedClearTimer = setTimeout(() => {
+            lastDeletedClearTimer = null;
+            set({ lastDeletedSnapshot: null });
+          }, 30000);
         }
 
         const parentPath = resolveFolderPath(item.parentId, state.items, state.rootFolderPath);
@@ -1683,19 +1939,80 @@ const useNotesStore = create(
         });
 
         if (item.type === "note") {
-          try {
-            const content = await readMarkdownFile(newPath);
-            set((current) => ({
-              items: current.items.map((entry) =>
-                entry.filePath === newPath ? { ...entry, content } : entry
-              ),
-            }));
-          } catch (error) {
-            console.error("Failed to read moved note:", error);
+          const moved = get().items.find((entry) => entry.filePath === newPath);
+          if (!moved || typeof moved.content !== "string") {
+            try {
+              const content = await readMarkdownFile(newPath);
+              set((current) => ({
+                items: current.items.map((entry) =>
+                  entry.filePath === newPath ? { ...entry, content } : entry
+                ),
+              }));
+            } catch (error) {
+              console.error("Failed to read moved note:", error);
+            }
           }
         }
 
         return buildId(item.type === "note" ? "note" : "folder", newPath);
+      },
+
+      /** Batch-move multiple items with a single vault refresh instead of K rescans. */
+      moveItems: async (itemIds = [], targetFolderId) => {
+        if (!Array.isArray(itemIds) || itemIds.length === 0) return [];
+        if (itemIds.length === 1) {
+          const res = await get().moveItem(itemIds[0], targetFolderId);
+          return res ? [res] : [];
+        }
+        const state = get();
+        const { rootFolderId, rootFolderPath } = state;
+        const destinationId = targetFolderId || rootFolderId;
+        const targetPath =
+          rootFolderPath && destinationId
+            ? resolveFolderPath(destinationId, state.items, rootFolderPath)
+            : null;
+        if (!targetPath) return [];
+
+        const movedIds = [];
+        for (const id of itemIds) {
+          const item = state.items.find((entry) => entry.id === id);
+          if (!item || !item.filePath) continue;
+          if (item.type === "folder") {
+            const normalizedSource = normalizePath(item.filePath);
+            const normalizedTarget = normalizePath(targetPath);
+            if (normalizedTarget.startsWith(`${normalizedSource}/`)) continue;
+          }
+          cancelPendingNoteWrite(item.filePath);
+          const newPath = await moveEntryOnDisk(item.filePath, targetPath);
+          movedIds.push(buildId(item.type === "note" ? "note" : "folder", newPath));
+        }
+
+        if (movedIds.length > 0) {
+          await get().refreshRootFromDisk({
+            ensureExpandedPath: targetPath,
+            silent: true,
+          });
+        }
+        return movedIds;
+      },
+
+      /** Batch-delete multiple items with a single vault refresh instead of K rescans. */
+      deleteItems: async (itemIds = []) => {
+        if (!Array.isArray(itemIds) || itemIds.length === 0) return;
+        if (itemIds.length === 1) {
+          await get().deleteItem(itemIds[0]);
+          return;
+        }
+        const state = get();
+        for (const id of itemIds) {
+          const item = state.items.find((entry) => entry.id === id);
+          if (!item || !item.filePath) continue;
+          cancelPendingNoteWrite(item.filePath);
+          removeDraftCacheEntry(item.filePath);
+          removeNoteHistory(item.filePath);
+          await deleteEntryOnDisk(item.filePath);
+        }
+        await get().refreshRootFromDisk({ silent: true });
       },
 
       moveItemToRoot: async (itemId) => {
@@ -1887,8 +2204,9 @@ const useNotesStore = create(
       },
 
       getChildren: (parentId) => {
-        const { items } = get();
-        return items.filter((item) => item.parentId === parentId);
+        const { items, rootFolderPath } = get();
+        const { childrenByParentId } = getVaultIndexes(items, rootFolderPath);
+        return childrenByParentId.get(parentId ?? null) || [];
       },
 
       getFolders: () => {
@@ -1902,44 +2220,53 @@ const useNotesStore = create(
       },
 
       findNoteByLinkTarget: (target) => {
-        const key = buildNoteLinkKey(target);
+        const raw = String(target || "").trim();
+        const withoutFragment = stripWikiFragment(raw);
+        const key = buildNoteLinkKey(withoutFragment);
         if (!key) return null;
-        const link = { key, kind: isHtmlPath(String(target || "").trim()) ? "html" : null };
-        return resolveLink(buildLinkIndex(get().items), link);
+        const { items, rootFolderPath } = get();
+        const link = { key, kind: isHtmlPath(withoutFragment) ? "html" : null };
+        return resolveLink(buildLinkIndex(items, rootFolderPath), link);
       },
 
       getOutgoingLinks: (noteId) => {
-        const { items } = get();
-        const note = items.find((item) => item.id === noteId && item.type === "note");
-        if (!note) return [];
+        const { items, rootFolderPath } = get();
+        const { itemById, linkIndex } = getVaultIndexes(items, rootFolderPath);
+        const note = itemById.get(noteId);
+        if (!note || note.type !== "note") return [];
 
-        const index = buildLinkIndex(items);
-        const links = note.links || extractWikiLinks(note.content);
+        const links = Array.isArray(note.links) ? note.links : extractWikiLinks(note.content);
 
         return links.map((link) => ({
           ...link,
-          note: resolveLink(index, link),
+          note: resolveLink(linkIndex, link),
         }));
       },
 
       getBrokenWikiLinks: () => {
-        const { items } = get();
-        const notes = items.filter((item) => item.type === "note");
-        const index = buildLinkIndex(items);
+        const { items, rootFolderPath } = get();
+        const { linkIndex } = getVaultIndexes(items, rootFolderPath);
         const brokenByKey = new Map();
 
-        notes.forEach((note) => {
-          const links = note.links || extractWikiLinks(note.content);
+        for (let i = 0; i < items.length; i++) {
+          const note = items[i];
+          if (note.type !== "note") continue;
+          const links = Array.isArray(note.links) ? note.links : extractWikiLinks(note.content);
 
-          links.forEach((link) => {
-            if (!link.key || resolveLink(index, link)) return;
+          for (let j = 0; j < links.length; j++) {
+            const link = links[j];
+            if (!link.key || resolveLink(linkIndex, link)) continue;
 
-            const entry = brokenByKey.get(link.key) || {
-              key: link.key,
-              target: link.target,
-              alias: link.alias || null,
-              sources: [],
-            };
+            let entry = brokenByKey.get(link.key);
+            if (!entry) {
+              entry = {
+                key: link.key,
+                target: link.target,
+                alias: link.alias || null,
+                sources: [],
+              };
+              brokenByKey.set(link.key, entry);
+            }
 
             if (!entry.sources.some((source) => source.id === note.id)) {
               entry.sources.push({
@@ -1948,34 +2275,22 @@ const useNotesStore = create(
                 filePath: note.filePath,
               });
             }
-
-            brokenByKey.set(link.key, entry);
-          });
-        });
+          }
+        }
 
         return Array.from(brokenByKey.values()).sort((a, b) => a.target.localeCompare(b.target));
       },
 
       getBacklinks: (noteId) => {
-        const { items } = get();
-        const target = items.find((item) => item.id === noteId && item.type === "note");
-        if (!target) return [];
+        const { items, rootFolderPath } = get();
+        const { backlinksById } = getVaultIndexes(items, rootFolderPath);
+        return backlinksById.get(noteId) || [];
+      },
 
-        const targetKey = target.linkKey || buildNoteLinkKey(target.name);
-        if (!targetKey) return [];
-        // A backlink is a link that *resolves* here: with a note and an HTML
-        // document of the same name, `[[X]]` belongs to the note.
-        const index = buildLinkIndex(items);
-
-        return items
-          .filter((item) => {
-            if (item.type !== "note" || item.id === noteId) return false;
-            const links = item.links || extractWikiLinks(item.content);
-            return links.some(
-              (link) => link.key === targetKey && resolveLink(index, link)?.id === target.id
-            );
-          })
-          .sort((a, b) => a.name.localeCompare(b.name));
+      getBacklinkCount: (noteId) => {
+        const { items, rootFolderPath } = get();
+        const { backlinkCountById } = getVaultIndexes(items, rootFolderPath);
+        return backlinkCountById.get(noteId) || 0;
       },
 
       getRecentNotes: () => {
@@ -2434,12 +2749,12 @@ const useNotesStore = create(
           return items;
         }
 
-        // Return notes that contain ALL selected tags (AND logic)
+        // Return notes that contain ALL selected tags (AND logic), using cached `item.tags`
         return items.filter((item) => {
-          if (item.type !== "note" || !item.content) return false;
+          if (item.type !== "note") return false;
           if (isHtmlDocument(item)) return false;
 
-          const noteTags = extractTags(item.content);
+          const noteTags = Array.isArray(item.tags) ? item.tags : extractTags(item.content);
           return selectedTags.every((tag) => noteTags.includes(tag));
         });
       },
@@ -2483,25 +2798,133 @@ const useNotesStore = create(
       // vault persists under its own key. The main window keeps the original
       // name, which is what existing installs restore from.
       name: notesStorageKey(),
-      partialize: (state) => ({
-        // Only loose files and scratch buffers need localStorage persistence.
-        // Vault-backed notes are re-read from disk by refreshRootFromDisk / loadFolderFromSystem on launch,
-        // so serializing thousands of vault notes into localStorage on every store change is eliminated.
-        items: state.items.map((item) =>
-          item.type === "note" && item.filePath && !item.isLoose ? { ...item, content: null } : item
-        ),
-        currentNoteId: state.currentNoteId,
-        expandedFolders: state.expandedFolders,
-        rootFolderPath: state.rootFolderPath,
-        rootFolderId: state.rootFolderId,
-        recentNotes: state.recentNotes,
-        pinnedNotes: state.pinnedNotes,
-        openNoteIds: state.openNoteIds,
-        sidebarWidth: state.sidebarWidth,
-        editorSplitRatio: state.editorSplitRatio,
-        recentWorkspaces: state.recentWorkspaces,
-        savedWorkspaceViews: state.savedWorkspaceViews,
+      storage: createJSONStorage(() => {
+        const isTestEnv = Boolean(
+          typeof import.meta !== "undefined" && import.meta.env && import.meta.env.VITEST
+        );
+        let pendingKey = null;
+        let pendingVal = null;
+        let timer = null;
+        let lastWritten = null;
+
+        const flushNow = () => {
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          if (pendingKey !== null && pendingVal !== null && typeof window !== "undefined") {
+            try {
+              if (pendingVal !== lastWritten) {
+                window.localStorage.setItem(pendingKey, pendingVal);
+                lastWritten = pendingVal;
+              }
+            } catch {
+              // Ignore quota errors gracefully
+            }
+          }
+          pendingKey = null;
+          pendingVal = null;
+        };
+
+        if (typeof window !== "undefined" && !isTestEnv) {
+          window.addEventListener("beforeunload", flushNow);
+          window.addEventListener("pagehide", flushNow);
+        }
+
+        return {
+          getItem: (name) => {
+            if (typeof window === "undefined") return null;
+            return window.localStorage.getItem(name);
+          },
+          setItem: (name, value) => {
+            if (typeof window === "undefined") return;
+            if (value === lastWritten) return;
+            if (isTestEnv) {
+              try {
+                window.localStorage.setItem(name, value);
+                lastWritten = value;
+              } catch {
+                // ignore
+              }
+              return;
+            }
+            pendingKey = name;
+            pendingVal = value;
+            if (timer !== null) clearTimeout(timer);
+            timer = setTimeout(flushNow, 300);
+          },
+          removeItem: (name) => {
+            if (timer !== null) {
+              clearTimeout(timer);
+              timer = null;
+            }
+            pendingKey = null;
+            pendingVal = null;
+            lastWritten = null;
+            if (typeof window !== "undefined") {
+              window.localStorage.removeItem(name);
+            }
+          },
+        };
       }),
+      partialize: (() => {
+        const slimCache = new WeakMap();
+        const MAX_PERSISTED_VAULT_ITEMS = 1500;
+        const slimItems = (items) => {
+          if (!Array.isArray(items)) return [];
+          const hit = slimCache.get(items);
+          if (hit) return hit;
+          const out = [];
+          let vaultCount = 0;
+          for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            if (item.type === "note" && item.filePath && !item.isLoose) {
+              if (vaultCount >= MAX_PERSISTED_VAULT_ITEMS) continue;
+              vaultCount++;
+              // Slim skeleton only: drops heavy derived arrays (links, tags, properties)
+              // and note body so 1,500 items fit in ~150 KB instead of 4+ MB.
+              out.push({
+                id: item.id,
+                name: item.name,
+                parentId: item.parentId,
+                type: item.type,
+                kind: item.kind,
+                filePath: item.filePath,
+                content: null,
+              });
+            } else if (item.type === "folder" && item.filePath) {
+              if (vaultCount >= MAX_PERSISTED_VAULT_ITEMS) continue;
+              vaultCount++;
+              out.push({
+                id: item.id,
+                name: item.name,
+                parentId: item.parentId,
+                type: item.type,
+                filePath: item.filePath,
+              });
+            } else {
+              out.push(item);
+            }
+          }
+          slimCache.set(items, out);
+          return out;
+        };
+
+        return (state) => ({
+          items: slimItems(state.items),
+          currentNoteId: state.currentNoteId,
+          expandedFolders: state.expandedFolders,
+          rootFolderPath: state.rootFolderPath,
+          rootFolderId: state.rootFolderId,
+          recentNotes: state.recentNotes,
+          pinnedNotes: state.pinnedNotes,
+          openNoteIds: state.openNoteIds,
+          sidebarWidth: state.sidebarWidth,
+          editorSplitRatio: state.editorSplitRatio,
+          recentWorkspaces: state.recentWorkspaces,
+          savedWorkspaceViews: state.savedWorkspaceViews,
+        });
+      })(),
       onRehydrateStorage: () => (state) => {
         if (!state) return;
         // Loose files (opened from anywhere) and scratch buffers live in `items`

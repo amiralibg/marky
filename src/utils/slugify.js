@@ -5,8 +5,10 @@
  * @returns {string} The slugified ID
  */
 export function slugify(text) {
-  return text
+  return String(text || "")
+    .normalize("NFKC")
     .toLowerCase()
-    .replace(/[^\w\s-]/g, "")
+    .trim()
+    .replace(/[^\p{L}\p{N}\u200c\s_-]/gu, "")
     .replace(/\s+/g, "-");
 }

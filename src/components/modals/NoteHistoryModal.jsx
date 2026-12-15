@@ -81,7 +81,7 @@ const DiffView = ({ diffLines }) => {
                 <td className="diff-indicator">
                   {entry.type === "add" ? "+" : entry.type === "remove" ? "−" : " "}
                 </td>
-                <td className="diff-content">
+                <td className="diff-content" dir="auto">
                   <span>{entry.line || "\u00A0"}</span>
                 </td>
               </tr>

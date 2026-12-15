@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import { memo, useMemo, useState, useRef, useEffect } from "react";
 import useNotesStore from "../../store/notesStore";
 import useSettingsStore from "../../store/settingsStore";
 import useUIStore from "../../store/uiStore";
@@ -39,19 +39,18 @@ const TreeItem = ({
   requestRename = false,
   onRenameHandled,
 }) => {
-  const {
-    currentNoteId,
-    expandedFolders,
-    toggleFolder,
-    selectNote,
-    getChildren,
-    renameItem,
-    isPinned,
-    getBacklinks,
-  } = useNotesStore();
+  const isFolder = item.type === "folder";
+  const isSelected = useNotesStore((s) => !isFolder && s.currentNoteId === item.id);
+  const isExpanded = useNotesStore((s) => isFolder && s.expandedFolders.includes(item.id));
+  const isItemPinned = useNotesStore((s) => !isFolder && s.pinnedNotes.includes(item.id));
+  const backlinksCount = useNotesStore((s) => (!isFolder ? s.getBacklinkCount(item.id) : 0));
+  const toggleFolder = useNotesStore((s) => s.toggleFolder);
+  const selectNote = useNotesStore((s) => s.selectNote);
+  const getChildren = useNotesStore((s) => s.getChildren);
+  const renameItem = useNotesStore((s) => s.renameItem);
   const sidebarDensity = useSettingsStore((state) => state.sidebarDensity);
   const showSidebarMetadata = useSettingsStore((state) => state.showSidebarMetadata);
-  const { addNotification } = useUIStore();
+  const addNotification = useUIStore((state) => state.addNotification);
 
   const [isRenaming, setIsRenaming] = useState(false);
   const [renamingValue, setRenamingValue] = useState(item.name);
@@ -59,17 +58,18 @@ const TreeItem = ({
   const isDraggingRef = useRef(false);
   const dragStartTimeRef = useRef(null);
 
-  const isFolder = item.type === "folder";
   const isHtml = !isFolder && isHtmlDocument(item);
-  const isExpanded = expandedFolders.includes(item.id);
 
-  // Use filtered children if search is active
+  // Use filtered children if search is active (O(1) set lookup instead of O(N^2) .some())
+  const filteredIdSet = useMemo(
+    () => (filteredItems ? new Set(filteredItems.map((fi) => fi.id)) : null),
+    [filteredItems]
+  );
   const allChildren = isFolder ? getChildren(item.id) : [];
-  const children = filteredItems
-    ? allChildren.filter((child) => filteredItems.some((fi) => fi.id === child.id))
+  const children = filteredIdSet
+    ? allChildren.filter((child) => filteredIdSet.has(child.id))
     : allChildren;
 
-  const isSelected = item.type === "note" && currentNoteId === item.id;
   // Part of a Ctrl/Cmd- or Shift-click selection. Notes and folders alike, since
   // a selection is something you delete or drag, not something you open.
   const isMultiSelected = Boolean(selectedIds?.has(item.id));
@@ -77,9 +77,6 @@ const TreeItem = ({
 
   // Get cached tags from store
   const noteTags = item.type === "note" ? item.tags || [] : [];
-
-  // Get backlinks count for notes
-  const backlinksCount = item.type === "note" ? getBacklinks(item.id).length : 0;
 
   // Helper to check if target is a descendant of source
   function isDescendantOf(targetId, sourceId, getChildrenFn) {
@@ -125,7 +122,7 @@ const TreeItem = ({
       ? "pe-2.5 my-px min-h-10"
       : "pe-2.5 my-px min-h-8";
   const nameDensityClass = isCompactDensity
-    ? "text-[13px] leading-4"
+    ? "text-[13px] leading-[1.4]"
     : isSpaciousDensity
       ? "text-[14px] leading-5"
       : "text-[13.5px] leading-5";
@@ -505,7 +502,7 @@ const TreeItem = ({
     // The pin marker is navigation, not decoration — a pinned note's whole
     // point is being findable, so it shows whether or not the optional
     // metadata (tags, backlink counts) is enabled.
-    if (isPinned(item.id)) metadataParts.push("pinned");
+    if (isItemPinned) metadataParts.push("pinned");
     if (backlinksCount > 0) {
       metadataParts.push(`${backlinksCount} backlink${backlinksCount !== 1 ? "s" : ""}`);
     }
@@ -643,7 +640,7 @@ const TreeItem = ({
                 }
               />
             </svg>
-            {isPinned(item.id) && (
+            {isItemPinned && (
               <svg
                 className={`${isCompactDensity ? "w-2.5 h-2.5 me-0.5" : "w-3 h-3 me-1"} text-text-muted`}
                 fill="currentColor"
@@ -660,6 +657,7 @@ const TreeItem = ({
         {isRenaming ? (
           <input
             type="text"
+            dir="auto"
             value={renamingValue}
             onChange={(e) => setRenamingValue(e.target.value)}
             onBlur={handleRename}
@@ -675,6 +673,7 @@ const TreeItem = ({
                 clip before it does (tags at 100× the rate), so a tagged note
                 never collapses to its first letter. */}
             <span
+              dir="auto"
               className={`flex-[1_1_auto] min-w-0 ${nameDensityClass} truncate`}
               title={item.filePath || item.name}
             >
@@ -747,7 +746,9 @@ const TreeItem = ({
             false,
             new Set(
               children
-                .filter((child) => child.type === "note" && isPinned(child.id))
+                .filter(
+                  (child) => child.type === "note" && useNotesStore.getState().isPinned(child.id)
+                )
                 .map((child) => child.id)
             )
           ).map((child) => (
@@ -792,4 +793,4 @@ const TreeItem = ({
   );
 };
 
-export default TreeItem;
+export default memo(TreeItem);

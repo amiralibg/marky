@@ -285,7 +285,7 @@ fn read_json_file<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
     serde_json::from_str(&raw).ok()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn read_note_history(
     app: tauri::AppHandle,
     file_path: String,
@@ -299,7 +299,7 @@ fn read_note_history(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn append_note_history(
     app: tauri::AppHandle,
     file_path: String,
@@ -376,7 +376,7 @@ fn clear_all_history(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn read_all_drafts(app: tauri::AppHandle) -> Result<Vec<DraftEntry>, String> {
     let dir = side_store_dir(&app, "drafts")?;
     let mut drafts = Vec::new();
@@ -393,7 +393,7 @@ fn read_all_drafts(app: tauri::AppHandle) -> Result<Vec<DraftEntry>, String> {
     Ok(drafts)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn write_draft(
     app: tauri::AppHandle,
     file_path: String,
@@ -714,7 +714,7 @@ fn build_walker(
     Ok(builder)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn scan_folder_for_markdown(
     folder_path: String,
     ignore_patterns: Option<Vec<String>>,
@@ -795,13 +795,26 @@ struct AttachmentFile {
     path: String,
 }
 
+/// Flushes a parallel walker thread's local batch into the shared collector
+/// once when the worker finishes, eliminating per-file mutex contention.
+struct LocalBatch<T> {
+    items: Vec<T>,
+    target: Arc<Mutex<Vec<T>>>,
+}
+
+impl<T> Drop for LocalBatch<T> {
+    fn drop(&mut self) {
+        if !self.items.is_empty() {
+            if let Ok(mut out) = self.target.lock() {
+                out.append(&mut self.items);
+            }
+        }
+    }
+}
+
 /// Index the media files in a workspace so image references can be resolved.
-///
-/// An imported Obsidian vault writes its images as `![[shot.png]]` — a bare
-/// name with no path — and as paths relative to either the note or the vault
-/// root. Only the first of those can be resolved without knowing what is
-/// actually on disk, which is what this list provides.
-#[tauri::command]
+/// Runs asynchronously and in parallel across CPU cores.
+#[tauri::command(async)]
 fn scan_workspace_attachments(
     folder_path: String,
     ignore_patterns: Option<Vec<String>>,
@@ -812,26 +825,40 @@ fn scan_workspace_attachments(
         return Err("Path is not a directory".to_string());
     }
 
-    let mut attachments = Vec::new();
-    let walker = build_walker(&path, ignore_patterns)?.build();
-
-    for entry in walker {
-        let Ok(entry) = entry else { continue };
-        if entry.depth() == 0 {
-            continue;
-        }
-        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            continue;
-        }
-        let entry_path = entry.path();
-        if !is_media_extension(entry_path) {
-            continue;
-        }
-        attachments.push(AttachmentFile {
-            name: entry.file_name().to_string_lossy().to_string(),
-            path: entry_path.to_string_lossy().to_string(),
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    build_walker(&path, ignore_patterns)?
+        .build_parallel()
+        .run(|| {
+            let mut local = LocalBatch {
+                items: Vec::with_capacity(32),
+                target: Arc::clone(&collected),
+            };
+            Box::new(move |entry| {
+                let Ok(entry) = entry else {
+                    return ignore::WalkState::Continue;
+                };
+                if entry.depth() == 0 {
+                    return ignore::WalkState::Continue;
+                }
+                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    return ignore::WalkState::Continue;
+                }
+                let entry_path = entry.path();
+                if !is_media_extension(entry_path) {
+                    return ignore::WalkState::Continue;
+                }
+                local.items.push(AttachmentFile {
+                    name: entry.file_name().to_string_lossy().to_string(),
+                    path: entry_path.to_string_lossy().to_string(),
+                });
+                ignore::WalkState::Continue
+            })
         });
-    }
+
+    let attachments = Arc::try_unwrap(collected)
+        .map_err(|_| "Attachment walker outlived the collector".to_string())?
+        .into_inner()
+        .map_err(|e| format!("Failed to collect attachment scan results: {}", e))?;
 
     Ok(attachments)
 }
@@ -867,7 +894,7 @@ struct WorkspaceFile {
 /// returned with `content: None` so an incremental refresh re-reads only what
 /// actually changed. A `0` stat means the platform gave us no metadata, which is
 /// always treated as "changed".
-#[tauri::command]
+#[tauri::command(async)]
 fn read_workspace_files(
     folder_path: String,
     ignore_patterns: Option<Vec<String>>,
@@ -894,7 +921,10 @@ fn read_workspace_files(
     build_walker(&path, ignore_patterns)?
         .build_parallel()
         .run(|| {
-            let collected = Arc::clone(&collected);
+            let mut local = LocalBatch {
+                items: Vec::with_capacity(64),
+                target: Arc::clone(&collected),
+            };
             let known = &known;
             Box::new(move |entry| {
                 let Ok(entry) = entry else {
@@ -932,9 +962,6 @@ fn read_workspace_files(
                         is_dir: false,
                         modified,
                         size,
-                        // A file that fails to read comes back as empty rather
-                        // than failing the whole load, matching the previous
-                        // per-file behaviour.
                         content: if unchanged {
                             None
                         } else {
@@ -945,9 +972,7 @@ fn read_workspace_files(
                     return ignore::WalkState::Continue;
                 };
 
-                if let Ok(mut out) = collected.lock() {
-                    out.push(file);
-                }
+                local.items.push(file);
                 ignore::WalkState::Continue
             })
         });
@@ -958,6 +983,80 @@ fn read_workspace_files(
         .map_err(|e| format!("Failed to collect scan results: {}", e))?;
 
     Ok(files)
+}
+
+fn should_ignore_watched_path(root: &Path, path: &Path) -> bool {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    for component in rel.components() {
+        if let std::path::Component::Normal(os_str) = component {
+            let name = os_str.to_string_lossy();
+            if name.starts_with('.')
+                || name.eq_ignore_ascii_case("node_modules")
+                || name == "target"
+                || name == "dist"
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Copy an Obsidian vault into a destination parent folder while omitting
+/// `.obsidian`, `.trash`, `.git`, and `node_modules`.
+fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("Failed to create folder {}: {}", dst.display(), e))?;
+    let entries = fs::read_dir(src).map_err(|e| format!("Failed to read {}: {}", src.display(), e))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == ".obsidian"
+            || name_str == ".trash"
+            || name_str == ".git"
+            || name_str.eq_ignore_ascii_case("node_modules")
+            || name_str == ".DS_Store"
+        {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            copy_dir_filtered(&src_path, &dst_path)?;
+        } else if file_type.is_file() {
+            fs::copy(&src_path, &dst_path)
+                .map_err(|e| format!("Failed to copy {}: {}", src_path.display(), e))?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn copy_vault_without_obsidian(
+    source_path: String,
+    destination_path: String,
+) -> Result<String, String> {
+    let src = PathBuf::from(&source_path);
+    let dst_parent = PathBuf::from(&destination_path);
+    if !src.is_dir() {
+        return Err("Source vault folder does not exist".to_string());
+    }
+    if !dst_parent.is_dir() {
+        return Err("Destination folder does not exist".to_string());
+    }
+    let vault_name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("Imported Vault");
+    let (target, _) = resolve_unique_path(&dst_parent, vault_name, true)?;
+    copy_dir_filtered(&src, &target)?;
+    Ok(target.to_string_lossy().to_string())
 }
 
 #[tauri::command]
@@ -975,41 +1074,38 @@ fn watch_folder(
     let label = window.label().to_string();
     let owner = label.clone();
     let app = window.app_handle().clone();
+    let watch_root = path.clone();
 
     let mut debouncer = new_debouncer(
         Duration::from_millis(500),
         None,
         move |result: DebounceEventResult| match result {
             Ok(events) => {
+                // Deduplicate burst events per tick and skip anything inside
+                // dot-directories (`.git`, `.obsidian`, `.trash`) or `node_modules`.
+                let mut seen = std::collections::HashSet::new();
                 for event in events {
-                    for path in &event.paths {
-                        if let Some(file_name) = path.file_name() {
-                            let name = file_name.to_string_lossy();
-                            if name.starts_with('.') {
-                                continue;
-                            }
+                    for changed_path in &event.paths {
+                        if should_ignore_watched_path(&watch_root, changed_path) {
+                            continue;
+                        }
+                        if !seen.insert(changed_path.clone()) {
+                            continue;
+                        }
+                        if changed_path.is_dir() || is_note_extension(changed_path) {
+                            let event_type = match event.kind {
+                                notify::EventKind::Create(_) => "create",
+                                notify::EventKind::Modify(_) => "modify",
+                                notify::EventKind::Remove(_) => "remove",
+                                _ => "other",
+                            };
 
-                            if path.is_dir() || is_note_extension(path) {
-                                let event_type = match event.kind {
-                                    notify::EventKind::Create(_) => "create",
-                                    notify::EventKind::Modify(_) => "modify",
-                                    notify::EventKind::Remove(_) => "remove",
-                                    _ => "other",
-                                };
-
-                                let change_event = FileChangeEvent {
-                                    event_type: event_type.to_string(),
-                                    path: path.to_string_lossy().to_string(),
-                                    window: owner.clone(),
-                                };
-
-                                // Named for the window that asked for this
-                                // watch, so a change in one vault does not make
-                                // every other open vault rescan itself. Sent as
-                                // a broadcast for the same reason menu actions
-                                // are — see `emit_to_focused`.
-                                let _ = app.emit("file-change", change_event);
-                            }
+                            let change_event = FileChangeEvent {
+                                event_type: event_type.to_string(),
+                                path: changed_path.to_string_lossy().to_string(),
+                                window: owner.clone(),
+                            };
+                            let _ = app.emit("file-change", change_event);
                         }
                     }
                 }
@@ -1799,6 +1895,7 @@ fn main() {
             delete_entry,
             move_entry,
             copy_entries_to_folder,
+            copy_vault_without_obsidian,
             watch_folder,
             stop_watching,
             show_main_window,

@@ -95,7 +95,8 @@ const EditorScrollFade = forwardRef(
 
     // Re-checked on resize and on content growth as well as on scroll: a note
     // that grows past the viewport as you type has to start fading its bottom
-    // edge without a scroll event ever firing.
+    // edge without a scroll event ever firing. Keep `children` out of deps so
+    // typing never disconnects/recreates ResizeObserver or forces layout reflow.
     useEffect(() => {
       const el = scrollerRef.current;
       if (!enabled || !el) return undefined;
@@ -103,9 +104,17 @@ const EditorScrollFade = forwardRef(
       syncEdges();
       const observer = new ResizeObserver(syncEdges);
       observer.observe(el);
-      if (el.firstElementChild) observer.observe(el.firstElementChild);
-      return () => observer.disconnect();
-    }, [enabled, syncEdges, children]);
+      const observeChild = () => {
+        if (el.firstElementChild) observer.observe(el.firstElementChild);
+      };
+      observeChild();
+      const mo = new MutationObserver(observeChild);
+      mo.observe(el, { childList: true });
+      return () => {
+        mo.disconnect();
+        observer.disconnect();
+      };
+    }, [enabled, syncEdges]);
 
     if (!enabled) {
       return (

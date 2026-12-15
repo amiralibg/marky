@@ -5,8 +5,9 @@ import useUIStore from "../../store/uiStore";
 import { BusyButton } from "../ui/Loading";
 
 function OnboardingModal({ onSkip }) {
-  const { loadFolderFromSystem } = useNotesStore();
-  const { addNotification } = useUIStore();
+  const loadFolderFromSystem = useNotesStore((s) => s.loadFolderFromSystem);
+  const addNotification = useUIStore((s) => s.addNotification);
+  const openObsidianImportModal = useUIStore((s) => s.openObsidianImportModal);
   const [isLoading, setIsLoading] = useState(false);
 
   const handleSelectWorkspace = async () => {
@@ -63,6 +64,16 @@ function OnboardingModal({ onSkip }) {
         <div className="modal-footer px-6 pb-6 pt-8">
           <button type="button" onClick={onSkip} className="btn">
             Skip for now
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onSkip?.();
+              openObsidianImportModal(null);
+            }}
+            className="btn"
+          >
+            Import from Obsidian
           </button>
           <BusyButton
             onClick={handleSelectWorkspace}

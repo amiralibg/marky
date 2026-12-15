@@ -5,8 +5,10 @@ import useUIStore from "../../store/uiStore";
 import { BusyButton } from "../ui/Loading";
 
 function WorkspaceRequiredModal() {
-  const { loadFolderFromSystem } = useNotesStore();
-  const { setShowWorkspaceModal, addNotification } = useUIStore();
+  const loadFolderFromSystem = useNotesStore((s) => s.loadFolderFromSystem);
+  const setShowWorkspaceModal = useUIStore((s) => s.setShowWorkspaceModal);
+  const openObsidianImportModal = useUIStore((s) => s.openObsidianImportModal);
+  const addNotification = useUIStore((s) => s.addNotification);
   const [isLoading, setIsLoading] = useState(false);
 
   const handleImportFolder = async () => {
@@ -46,6 +48,16 @@ function WorkspaceRequiredModal() {
         <div className="modal-footer pt-6">
           <button type="button" onClick={() => setShowWorkspaceModal(false)} className="btn">
             Cancel
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setShowWorkspaceModal(false);
+              openObsidianImportModal(null);
+            }}
+            className="btn"
+          >
+            Move from Obsidian
           </button>
           <BusyButton
             onClick={handleImportFolder}

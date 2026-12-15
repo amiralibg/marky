@@ -690,6 +690,18 @@ export const VIEW_MODE_DEFAULT = "live";
 export const normalizeViewMode = (value) =>
   VIEW_MODES.includes(value) ? value : VIEW_MODE_DEFAULT;
 
+export const TEXT_DIRECTIONS = ["auto", "ltr", "rtl"];
+export const TEXT_DIRECTION_DEFAULT = "auto";
+
+export const normalizeTextDirection = (value) =>
+  TEXT_DIRECTIONS.includes(value) ? value : TEXT_DIRECTION_DEFAULT;
+
+export const IMAGE_LINK_STYLES = ["markdown", "wikilink"];
+export const IMAGE_LINK_STYLE_DEFAULT = "markdown";
+
+export const normalizeImageLinkStyle = (value) =>
+  IMAGE_LINK_STYLES.includes(value) ? value : IMAGE_LINK_STYLE_DEFAULT;
+
 /**
  * The same choice for HTML documents, which have their own three views:
  * `preview` (the page, its scripts running), `edit` (typing on the page,
@@ -722,6 +734,12 @@ const createDefaultProfileSettings = () => ({
   translucencyAmount: TRANSLUCENCY_DEFAULT,
   ignorePatterns: "",
   attachmentFolder: DEFAULT_ATTACHMENT_FOLDER,
+  textDirection: TEXT_DIRECTION_DEFAULT,
+  imageLinkStyle: IMAGE_LINK_STYLE_DEFAULT,
+  autoUpdateLinksOnRename: true,
+  dailyNotesFolder: "",
+  dailyNotesFormat: "YYYY-MM-DD",
+  dailyNotesTemplate: "",
   vimMode: false,
   vimVisualLineMotion: true,
   saveMode: SAVE_MODE_DEFAULT,
@@ -775,6 +793,12 @@ const buildProfileSettingsSnapshot = (state) => ({
   translucencyAmount: clampTranslucency(state.translucencyAmount),
   ignorePatterns: state.ignorePatterns,
   attachmentFolder: state.attachmentFolder,
+  textDirection: normalizeTextDirection(state.textDirection),
+  imageLinkStyle: normalizeImageLinkStyle(state.imageLinkStyle),
+  autoUpdateLinksOnRename: state.autoUpdateLinksOnRename !== false,
+  dailyNotesFolder: state.dailyNotesFolder || "",
+  dailyNotesFormat: state.dailyNotesFormat || "YYYY-MM-DD",
+  dailyNotesTemplate: state.dailyNotesTemplate || "",
   vimMode: state.vimMode,
   vimVisualLineMotion: state.vimVisualLineMotion,
   saveMode: state.saveMode,
@@ -819,6 +843,17 @@ const mergeProfileSettings = (profile = {}) => {
   if (!ACCENT_COLORS.some((c) => c.id === merged.accentColorId)) merged.accentColorId = "purple";
   if (!EDITOR_WIDTHS.some((w) => w.id === merged.editorWidth)) merged.editorWidth = "default";
   merged.readingFont = normalizeReadingFont(merged.readingFont);
+  merged.textDirection = normalizeTextDirection(merged.textDirection);
+  merged.imageLinkStyle = normalizeImageLinkStyle(merged.imageLinkStyle);
+  merged.autoUpdateLinksOnRename = merged.autoUpdateLinksOnRename !== false;
+  merged.dailyNotesFolder =
+    typeof merged.dailyNotesFolder === "string" ? merged.dailyNotesFolder : "";
+  merged.dailyNotesFormat =
+    typeof merged.dailyNotesFormat === "string" && merged.dailyNotesFormat.trim()
+      ? merged.dailyNotesFormat.trim()
+      : "YYYY-MM-DD";
+  merged.dailyNotesTemplate =
+    typeof merged.dailyNotesTemplate === "string" ? merged.dailyNotesTemplate : "";
   // Profiles written before the setting existed carry no value: they take the
   // platform default rather than reading as an explicit "off".
   merged.translucentWindow =
@@ -895,8 +930,15 @@ const useSettingsStore = create(
       translucencyAmount: TRANSLUCENCY_DEFAULT,
       ignorePatterns: "", // extra scanner excludes, one glob per line
       // Where a pasted or dropped image is written, relative to the workspace
-      // root. Empty means the root itself, which is what Obsidian defaults to.
+      // root (or note-relative when starting with `./`).
       attachmentFolder: DEFAULT_ATTACHMENT_FOLDER,
+      textDirection: TEXT_DIRECTION_DEFAULT, // 'auto' | 'ltr' | 'rtl'
+      imageLinkStyle: IMAGE_LINK_STYLE_DEFAULT, // 'markdown' | 'wikilink'
+      autoUpdateLinksOnRename: true,
+      dailyNotesFolder: "",
+      dailyNotesFormat: "YYYY-MM-DD",
+      dailyNotesTemplate: "",
+      dismissedObsidianVaults: {},
       sidebarDensity: "comfortable", // 'compact' | 'comfortable' | 'spacious'
       showSidebarMetadata: true,
       openRecentOnStartup: true,
@@ -1043,6 +1085,28 @@ const useSettingsStore = create(
       },
       setAttachmentFolder: (folder) => {
         get().syncProfileState({ attachmentFolder: folder });
+      },
+      setTextDirection: (direction) => {
+        get().syncProfileState({ textDirection: normalizeTextDirection(direction) });
+      },
+      setImageLinkStyle: (style) => {
+        get().syncProfileState({ imageLinkStyle: normalizeImageLinkStyle(style) });
+      },
+      setAutoUpdateLinksOnRename: (enabled) => {
+        get().syncProfileState({ autoUpdateLinksOnRename: Boolean(enabled) });
+      },
+      setDailyNotesConfig: (partial) => {
+        get().syncProfileState(partial);
+      },
+      dismissObsidianPrompt: (workspacePath) => {
+        const normalizedPath = normalizeWorkspacePath(workspacePath);
+        if (!normalizedPath) return;
+        set((state) => ({
+          dismissedObsidianVaults: {
+            ...(state.dismissedObsidianVaults || {}),
+            [normalizedPath]: true,
+          },
+        }));
       },
       setSidebarDensity: (density) => {
         get().syncProfileState({ sidebarDensity: density });
@@ -1312,6 +1376,14 @@ const useSettingsStore = create(
         translucentWindow: state.translucentWindow,
         translucencyAmount: state.translucencyAmount,
         ignorePatterns: state.ignorePatterns,
+        attachmentFolder: state.attachmentFolder,
+        textDirection: state.textDirection,
+        imageLinkStyle: state.imageLinkStyle,
+        autoUpdateLinksOnRename: state.autoUpdateLinksOnRename,
+        dailyNotesFolder: state.dailyNotesFolder,
+        dailyNotesFormat: state.dailyNotesFormat,
+        dailyNotesTemplate: state.dailyNotesTemplate,
+        dismissedObsidianVaults: state.dismissedObsidianVaults,
         sidebarDensity: state.sidebarDensity,
         showSidebarMetadata: state.showSidebarMetadata,
         keymaps: state.keymaps,

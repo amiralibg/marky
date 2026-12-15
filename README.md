@@ -39,7 +39,7 @@ On macOS you can also install with Homebrew:
 brew install --cask amiralibg/marky/marky
 ```
 
-Current version: [`v1.10.0`](https://github.com/amiralibg/marky/releases/tag/v1.10.0).
+Current version: [`v1.11.0`](https://github.com/amiralibg/marky/releases/tag/v1.11.0).
 
 ## Highlights
 

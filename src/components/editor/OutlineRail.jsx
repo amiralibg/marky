@@ -65,7 +65,7 @@ const OutlineRail = ({ markdown, activeLine = 0, onSelect }) => {
     // The wrapper keeps `pointer-events-none` and carries the end padding, so
     // the interactive column stops short of the pane's scrollbar instead of
     // swallowing drags on it.
-    <div className="pointer-events-none absolute inset-y-0 right-0 z-30 flex items-center justify-end pe-3">
+    <div className="pointer-events-none absolute inset-y-0 end-0 z-30 flex items-center justify-end pe-3">
       {open && (
         // An outline, not a menu: rows carry no fill and no hover highlight.
         // Colour and weight do all the work, so the panel reads as a list of
@@ -79,6 +79,7 @@ const OutlineRail = ({ markdown, activeLine = 0, onSelect }) => {
           {headings.map((heading, i) => (
             <button
               key={`${heading.id}-${i}`}
+              dir="auto"
               onClick={() => select(heading)}
               onContextMenu={(event) => copyLink(event, heading)}
               title={`${heading.text}\nRight-click to copy a link`}
@@ -112,6 +113,7 @@ const OutlineRail = ({ markdown, activeLine = 0, onSelect }) => {
           return (
             <button
               key={`${heading.id}-${i}`}
+              dir="auto"
               onClick={() => select(heading)}
               onContextMenu={(event) => copyLink(event, heading)}
               aria-label={`Go to ${heading.text}`}
