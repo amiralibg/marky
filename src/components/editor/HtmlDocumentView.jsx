@@ -1,3 +1,4 @@
+import { usesCrlf } from "../../utils/lineBreaks";
 import {
   forwardRef,
   useCallback,
@@ -474,7 +475,7 @@ const HtmlDocumentView = forwardRef(
     const handleLinkRequestHandled = useCallback(() => setLinkRequested(false), []);
 
     const lineSeparator = useMemo(
-      () => (mode === "source" && /\r\n/.test(sourceRef.current) ? "\r\n" : null),
+      () => (mode === "source" && usesCrlf(sourceRef.current || "") ? "\r\n" : null),
       [mode, filePath]
     );
 

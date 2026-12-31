@@ -9,6 +9,7 @@ import { detectBaseDirection, detectDocumentDirection } from "../../utils/bidi";
 import { applyTextDirection, isolateCodeHtml, numeralStyle } from "../../utils/bidiDom";
 import { sanitizeToFragment } from "../../utils/sanitizeHtml";
 import { BLOCK_MATH_RE, INLINE_MATH_RE, renderMath } from "../../utils/math";
+import { markTaskLines, placeTaskLines } from "../../utils/taskList";
 import { parseFenceInfo, splitHighlightedLines } from "../../utils/codeFence";
 import {
   isAudioPath,
@@ -160,6 +161,18 @@ export const highlightCode = (text, lang, { detectLanguage = true } = {}) => {
     highlightCache.delete(highlightCache.keys().next().value);
   }
   return html;
+};
+
+/** A block's code as HTML, in marked or numbered lines when its fence asks. */
+export const codeBodyHtml = (text, info) => {
+  const html = highlightCode(text, info.lang);
+  if (!info.lineNumbers && info.marked.size === 0) return html;
+  return splitHighlightedLines(html)
+    .map((line, index) => {
+      const cls = info.marked.has(index + 1) ? "code-line is-marked" : "code-line";
+      return `<span class="${cls}">${line}</span>`;
+    })
+    .join("\n");
 };
 
 /**
@@ -756,15 +769,7 @@ if (!extensionsRegistered) {
         }
 
         const langLabel = lang || "text";
-        let highlighted = highlightCode(text, lang);
-        if (info.lineNumbers || info.marked.size > 0) {
-          highlighted = splitHighlightedLines(highlighted)
-            .map((line, index) => {
-              const cls = info.marked.has(index + 1) ? "code-line is-marked" : "code-line";
-              return `<span class="${cls}">${line}</span>`;
-            })
-            .join("\n");
-        }
+        const highlighted = codeBodyHtml(text, info);
         const label = info.title
           ? `<span class="code-block-title" dir="${detectBaseDirection(info.title)}">${escapeHtml(info.title)}</span>` +
             `<span class="code-block-lang">${escapeHtml(langLabel)}</span>`
@@ -932,15 +937,16 @@ const cutPieces = (tokens, firstLine, size) => {
  *
  * Every piece arrives finished: made safe, and laid out for mixed-direction
  * text, while still detached (see `applyTextDirection` for why that matters).
- * Its headings carry `data-line`, the source line they stand on.
+ * Its headings carry `data-line`, the source line they stand on, and with
+ * `taskLines` its checkboxes carry `data-task-line`.
  *
  * @returns {{ pieces: { line: number }[], render: (index: number) => DocumentFragment }}
  */
 export const startMarkdownRender = (
   markdown,
-  { textDirection = "auto", pieceSize = Infinity } = {}
+  { textDirection = "auto", pieceSize = Infinity, taskLines = false } = {}
 ) => {
-  const source = markdown || "";
+  const source = taskLines ? markTaskLines(markdown || "") : markdown || "";
   const parsed = parseFrontmatter(source);
   const card = parsed.hasFrontmatter ? renderFrontmatterCard(parsed.attributes) : "";
   const tokens = withDirection(textDirection, () => lexBody(parsed.body));
@@ -957,8 +963,9 @@ export const startMarkdownRender = (
     render(index) {
       const { from, to, line: startLine } = pieces[index];
       const own = tokens.slice(from, to);
-      const html =
-        (index === 0 ? card : "") + withDirection(textDirection, () => marked.parser(own));
+      const html = placeTaskLines(
+        (index === 0 ? card : "") + withDirection(textDirection, () => marked.parser(own))
+      );
       const fragment = sanitizeToFragment(html);
       applyTextDirection(fragment, layout);
 

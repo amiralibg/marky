@@ -65,6 +65,12 @@ describe("tidyPersianText and Tab", () => {
     expect(tidyPersianText(view)).toBe(false);
   });
 
+  it("tidies text whose lines ended the Windows way", () => {
+    open("سلام\r\nدوم\r\nمي خواهم بروم\r\n\r\nپایان متن", 0);
+    tidyPersianText(view);
+    expect(text()).toBe("سلام\nدوم\nمی\u200Cخواهم بروم\n\nپایان متن");
+  });
+
   it("nests a list item with Tab", () => {
     open("- one\n- two", 9);
     indentListOrTab(view);

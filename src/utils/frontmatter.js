@@ -257,6 +257,12 @@ const patchRawFrontmatter = (rawFrontmatter, updates) => {
   return out.join("\n").trim();
 };
 
+/** A `--- … ---` block with only `updates` changed; an empty value drops its key. */
+export const patchFrontmatterBlock = (block, updates) => {
+  const patched = patchRawFrontmatter(parseFrontmatter(block).raw, updates);
+  return patched ? `${FRONTMATTER_BOUNDARY}\n${patched}\n${FRONTMATTER_BOUNDARY}` : "";
+};
+
 export const writeFrontmatter = (content = "", attributes = {}) => {
   const parsed = parseFrontmatter(content);
   const serialized = stringifyFrontmatter(attributes);

@@ -14,7 +14,7 @@ vi.mock("../../utils/clipboard", () => ({
   },
 }));
 
-const { livePreview, livePreviewField, blockStepTarget, sourceOffset } =
+const { livePreview, livePreviewField, blockStepTarget, sourceOffset, joinFence, splitFence } =
   await import("./livePreview");
 const { mathSyntax } = await import("./mathSyntax");
 
@@ -591,13 +591,15 @@ describe("rebuilding only what changed", () => {
     "",
     "---",
     "",
+    "   $$ y $$",
+    "",
     "last line",
   ].join("\n");
 
   // A long run of random edits and cursor moves, each checked against a build
   // from nothing. The incremental path has no other definition of correct.
-  it("always matches a full rebuild", () => {
-    let seed = 7;
+  it.each([7, 8, 9])("always matches a full rebuild (seed %i)", (start) => {
+    let seed = start;
     const random = (n) => {
       seed = (seed * 1103515245 + 12345) % 2147483648;
       return seed % n;
@@ -670,6 +672,7 @@ describe("lists, callouts and code in lists", () => {
     expect(code.textContent).toBe("const a = 1;");
     code.dispatchEvent(new window.FocusEvent("focus"));
     code.textContent = "const a = 2;\nconst b = 3;";
+    code.dispatchEvent(new window.InputEvent("input", { bubbles: true }));
     code.dispatchEvent(new window.FocusEvent("blur"));
     expect(view.state.doc.toString()).toBe(
       "intro\n\n- item\n\n  ```js\n  const a = 2;\n  const b = 3;\n  ```\n"
@@ -691,5 +694,70 @@ describe("lists, callouts and code in lists", () => {
   it("puts the caret on the letter that was clicked", () => {
     expect(sourceOffset("**bold** x", "bold x", 2)).toBe(4);
     expect(sourceOffset("[text](url) y", "text y", 6)).toBe(13);
+  });
+});
+
+describe("looking at a block is not editing it", () => {
+  const visit = (el, change) => {
+    el.dispatchEvent(new window.FocusEvent("focus"));
+    el.dispatchEvent(new window.FocusEvent("focusin", { bubbles: true }));
+    if (change !== undefined) {
+      el.textContent = change;
+      el.dispatchEvent(new window.InputEvent("input", { bubbles: true }));
+    }
+    el.dispatchEvent(new window.FocusEvent("blur"));
+    el.dispatchEvent(new window.FocusEvent("focusout", { bubbles: true }));
+  };
+
+  it("leaves tabs, tilde fences, blank lines, pipes and YAML comments alone", () => {
+    const doc = [
+      "---",
+      "# a comment",
+      "title: x",
+      "nested:",
+      "  deep: 1",
+      "---",
+      "",
+      "intro",
+      "",
+      "```make",
+      "all:",
+      "\tcc main.c",
+      "",
+      "```",
+      "",
+      "~~~",
+      "tilde",
+      "~~~",
+      "",
+      "|a|b|",
+      "|-|-|",
+      "|1|2|",
+      "",
+    ].join("\n");
+    view = makeView(doc, doc.indexOf("intro"));
+    const codes = view.dom.querySelectorAll(".cm-lp-render pre > code");
+    expect(codes[0].textContent).toBe("all:\n\tcc main.c\n");
+    codes.forEach((code) => visit(code));
+    visit(view.dom.querySelector("td"));
+    visit(view.dom.querySelector(".frontmatter-value"));
+    expect(view.state.doc.toString()).toBe(doc);
+  });
+
+  it("writes back only what was typed", () => {
+    const doc = "---\n# a comment\ntitle: x\nother: y\n---\n\nintro\n\n~~~make\nall:\n\tcc\n~~~\n";
+    view = makeView(doc, doc.indexOf("intro"));
+    visit(view.dom.querySelector(".cm-lp-render pre > code"), "all:\n\tgcc");
+    visit(view.dom.querySelector(".frontmatter-value"), "z");
+    expect(view.state.doc.toString()).toBe(
+      doc.replace("\tcc", "\tgcc").replace("title: x", "title: z")
+    );
+  });
+
+  it("keeps a fence longer than any inside it", () => {
+    const { opening, closing, code } = splitFence("```md\ntext\n```");
+    expect(joinFence(opening, code, closing)).toBe("```md\ntext\n```");
+    expect(joinFence(opening, "```\ninner\n```", closing)).toBe("````md\n```\ninner\n```\n````");
+    expect(splitFence("```js\nstill typing").code).toBe("still typing");
   });
 });

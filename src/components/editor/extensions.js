@@ -69,9 +69,6 @@ export function createExtensions(options = {}) {
     // preview, wiki links, slash commands, table editing, image paste or
     // markdown formatting keys.
     language = "markdown",
-    // "\r\n" keeps a CRLF file's line endings through an edit; CodeMirror
-    // otherwise splits on any break and joins with "\n".
-    lineSeparator = null,
     // Global or per-note base direction: "auto" | "ltr" | "rtl"
     textDirection = "auto",
     // Optional pre-loaded dynamic modules (lazy-loaded on demand to keep startup fast)
@@ -99,7 +96,6 @@ export function createExtensions(options = {}) {
       : markdownSupport,
     // Colour in fenced code, wherever its source is showing.
     isHtml ? [] : codeHighlighting(),
-    lineSeparator ? EditorState.lineSeparator.of(lineSeparator) : [],
 
     // Text direction: RTL/LTR per block, mixed-script phrases isolated.
     bidiSupport({ isHtml, textDirection }),

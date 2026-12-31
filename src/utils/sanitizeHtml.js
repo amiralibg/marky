@@ -14,13 +14,26 @@ const CONFIG = {
   // and for copying; DOMPurify drops both by default and spills the text.
   ADD_TAGS: ["semantics", "annotation", "iframe"],
   ADD_ATTR: ["target", "controls", "preload", "open", "encoding"],
-  FORBID_TAGS: ["style", "form", "base", "link", "meta", "object", "embed", "dialog"],
+  FORBID_TAGS: [
+    "style",
+    "form",
+    "base",
+    "link",
+    "meta",
+    "object",
+    "embed",
+    "dialog",
+    "area",
+    "map",
+  ],
+  FORBID_ATTR: ["xlink:href"],
   // `name` and `id` clashes with `document` properties are handled by
   // SANITIZE_DOM, on by default. Local files arrive on Tauri's asset scheme.
   ALLOWED_URI_REGEXP:
     /^(?:(?:https?|mailto|tel|sms|callto|xmpp|asset|file|marky-doc|obsidian|blob):|data:(?:image|audio|video)\/|[^a-z]|[a-z+.-]+(?:[^a-z+.\-:]|$))/i,
 };
 
+const XHTML = "http://www.w3.org/1999/xhtml";
 let purifier = null;
 
 const getPurifier = () => {
@@ -29,15 +42,22 @@ const getPurifier = () => {
   purifier.addHook("uponSanitizeElement", (node, data) => {
     // The only frame Marky draws is its own PDF viewer, over a local file.
     if (data.tagName !== "iframe") return;
-    const local = /^(?:asset:|https?:\/\/asset\.localhost\/|\/)/i.test(
+    const local = /^(?:asset:|https?:\/\/asset\.localhost\/|\/(?!\/))[^?#]*\.pdf(?:[?#]|$)/i.test(
       node.getAttribute?.("src") || ""
     );
     if (!local || !node.classList?.contains("md-pdf-frame")) node.remove();
   });
   purifier.addHook("afterSanitizeAttributes", (node) => {
+    // Only an HTML link is a link: the click handler that sends it to the
+    // browser knows those. SVG and MathML have their own, which would load in
+    // the app's window.
+    if (node.hasAttribute?.("href") && !(node.tagName === "A" && node.namespaceURI === XHTML)) {
+      node.removeAttribute("href");
+    }
     // An overlay drawn by a note could pass itself off as part of the app.
-    const position = node.style?.position;
-    if (position === "fixed" || position === "sticky") node.style.position = "";
+    // Anything but the harmless values goes, `var(…)` included.
+    const position = node.style?.getPropertyValue("position");
+    if (position && !/^(?:static|relative)$/.test(position)) node.style.removeProperty("position");
   });
   return purifier;
 };

@@ -211,6 +211,32 @@ describe("untrusted notes", () => {
     expect(html).toContain("cover");
   });
 
+  it("leaves no link the app would follow in its own window", () => {
+    const html = renderMarkdownPreview(
+      [
+        '<svg><a xlink:href="https://evil.example"><text>x</text></a></svg>',
+        "",
+        '<map name="m"><area href="https://evil.example" shape="rect"></map>',
+        "",
+        '<math href="https://evil.example"><mi>x</mi></math>',
+        "",
+        '<iframe class="md-pdf-frame" src="//evil.example/x.pdf"></iframe>',
+        "",
+        '<iframe class="md-pdf-frame" src="/local.html"></iframe>',
+      ].join("\n")
+    );
+    expect(html).not.toMatch(/evil\.example|<iframe|<area/);
+    expect(renderMarkdownPreview("[ok](https://good.example)")).toContain(
+      'href="https://good.example"'
+    );
+  });
+
+  it("does not let a note cover the app", () => {
+    const html = renderMarkdownPreview('<div style="position:absolute;color:red">x</div>');
+    expect(html).not.toContain("position");
+    expect(html).toContain("red");
+  });
+
   it("keeps the HTML people do write in notes", () => {
     const html = renderMarkdownPreview(
       "<kbd>⌘K</kbd> H<sub>2</sub>O <u>under</u>\n\n<details open><summary>More</summary>Body</details>\n"

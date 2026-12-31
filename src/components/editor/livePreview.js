@@ -16,11 +16,12 @@ import {
   removeColumn,
   setColumnAlign,
 } from "./tableEdit";
-import { parseFrontmatter, stringifyFrontmatter } from "../../utils/frontmatter";
+import { parseFrontmatter, patchFrontmatterBlock } from "../../utils/frontmatter";
 import { copyText } from "../../utils/clipboard";
 import {
   CALLOUT_ICONS,
   CALLOUT_TYPE_ALIASES,
+  codeBodyHtml,
   detectCodeLanguage,
   highlightCode,
   renderMarkdownPiece,
@@ -251,6 +252,36 @@ const COMMON_LANGUAGES = [
   "sql",
 ];
 
+/** A fenced block's two fences and what is between them. */
+export function splitFence(source) {
+  const lines = source.split("\n");
+  const opening = lines[0];
+  const ticks = /^(`{3,}|~{3,})/.exec(opening)?.[1] ?? "```";
+  const last = lines.length > 1 ? lines[lines.length - 1].trim() : "";
+  // A block still being typed has no closing fence, and its last line is code.
+  const closed = last.length >= ticks.length && [...last].every((mark) => mark === ticks[0]);
+  return {
+    opening,
+    closing: closed ? lines[lines.length - 1] : "",
+    code: lines.slice(1, closed ? -1 : undefined).join("\n"),
+  };
+}
+
+/** Put a block back together, with fences longer than any inside it. */
+export function joinFence(opening, code, closing) {
+  const ticks = /^(`{3,}|~{3,})/.exec(opening)?.[1] ?? "```";
+  const mark = ticks[0];
+  let length = ticks.length;
+  for (const line of code.split("\n")) {
+    const run = new RegExp(`^ {0,3}(\\${mark}{3,})\\s*$`).exec(line)?.[1];
+    if (run) length = Math.max(length, run.length + 1);
+  }
+  const grown = mark.repeat(length);
+  const head = length > ticks.length ? grown + opening.slice(ticks.length) : opening;
+  const foot = !closing || closing.trim().length < length ? grown : closing;
+  return `${head}\n${code}\n${foot}`;
+}
+
 /**
  * Hover chrome for a rendered fenced-code block: click the language label to
  * change it (rewrites the fence's info string in the source), copy with one
@@ -345,7 +376,7 @@ function attachCodeChrome(wrap, view, { source, raw, indent, from }) {
 
           // Rewrite the opening fence's info string in place.
           // Only the language: a title or marked lines after it stay put.
-          const fence = source.match(/^(`{3,})[^\n`\s{]*/);
+          const fence = source.match(/^(`{3,}|~{3,})[^\n`\s{]*/);
           const liveFrom = getFrom();
           if (
             !fence ||
@@ -391,13 +422,9 @@ function attachCodeChrome(wrap, view, { source, raw, indent, from }) {
     }
     codeEl.spellcheck = false;
 
-    const fenceLine = () => {
-      const first = source.split("\n")[0] || "```";
-      const ticks = first.match(/^`{3,}/)?.[0] ?? "```";
-      return { opening: first, closing: ticks };
-    };
-    const fenceLang = () =>
-      parseFenceInfo((source.split("\n")[0] || "").replace(/^\s*`+/, "")).lang;
+    const { opening, closing, code: rawCodeText } = splitFence(source);
+    const info = parseFenceInfo(opening.replace(/^[`~]+/, ""));
+    const fenceLang = () => info.lang;
     // An unlabelled block is rendered with a detected language, so editing it
     // has to keep using that language rather than dropping to plain text. It is
     // detected once and then held: re-detecting per keystroke makes a block
@@ -409,12 +436,14 @@ function attachCodeChrome(wrap, view, { source, raw, indent, from }) {
       if (detectedLang === null) detectedLang = detectCodeLanguage(rawCode());
       return detectedLang;
     };
-    const rawCode = () => {
-      const lines = source.split("\n");
-      return lines.slice(1, -1).join("\n");
-    };
+    const rawCode = () => rawCodeText;
+
+    // Drawn from the source. The Markdown parser widens tabs on the way through,
+    // and committing its version would put spaces in a Makefile.
+    codeEl.innerHTML = codeBodyHtml(rawCodeText, info);
 
     let editing = false;
+    let typed = false;
     let highlightedHTML = null;
     let rehighlightTimer = null;
     let composing = false;
@@ -491,6 +520,7 @@ function attachCodeChrome(wrap, view, { source, raw, indent, from }) {
     });
 
     codeEl.addEventListener("input", () => {
+      typed = true;
       // Replacing the DOM mid-composition would cancel the IME session.
       if (!composing) scheduleRehighlight();
     });
@@ -500,13 +530,16 @@ function attachCodeChrome(wrap, view, { source, raw, indent, from }) {
       clearTimeout(rehighlightTimer);
       editing = false;
 
-      const text = codeEl.textContent.replace(/\n$/, "");
-      const { opening, closing } = fenceLine();
-      const next = `${opening}\n${text}\n${closing}`;
+      // The browser ends a block with a line break of its own as soon as Enter
+      // is pressed at the end. One the source had is the author's.
+      const shown = codeEl.textContent;
+      const text = shown.endsWith("\n") && !rawCodeText.endsWith("\n") ? shown.slice(0, -1) : shown;
+      const next = joinFence(opening, text, closing);
 
       const liveFrom = getFrom();
       if (
-        next !== source &&
+        typed &&
+        text !== rawCodeText &&
         view &&
         liveFrom != null &&
         view.state.doc.sliceString(liveFrom, liveFrom + raw.length) === raw
@@ -597,9 +630,17 @@ class FrontMatterWidget extends WidgetType {
     const from = this.dom ? (view.posAtDOM(this.dom) ?? this.from) : this.from;
     const to = from + this.source.length;
     if (view.state.doc.sliceString(from, to) !== this.source) return;
-    const serialized = stringifyFrontmatter(attributes);
-    // An empty card means the user cleared every field: drop the frontmatter.
-    const insert = serialized ? `---\n${serialized}\n---` : "";
+    // Only the fields that were changed are written. The card cannot show a
+    // comment or a nested value, so it must not be what decides their fate.
+    const before = this.parse();
+    const updates = {};
+    for (const key of new Set([...Object.keys(before), ...Object.keys(attributes)])) {
+      const was = before[key] ?? "";
+      const now = attributes[key] ?? "";
+      if (String(was).trim() !== String(now).trim()) updates[key] = now;
+    }
+    if (Object.keys(updates).length === 0) return;
+    const insert = patchFrontmatterBlock(this.source, updates);
     if (insert === this.source) return;
     view.dispatch({ changes: { from, to, insert } });
   }
@@ -781,9 +822,17 @@ class FrontMatterWidget extends WidgetType {
       // An emptied scalar or a chip row stripped of its chips drops the
       // property — the card is the whole truth, there is no separate
       // "delete key" affordance to learn.
+      if (!touched) return;
       attributes = collect();
       this.commit(view, attributes);
     });
+    // Looking is not editing: a click in and out leaves the text as it was.
+    let touched = false;
+    for (const type of ["input", "keydown"]) {
+      wrap.addEventListener(type, () => {
+        touched = true;
+      });
+    }
 
     return wrap;
   }
@@ -985,6 +1034,9 @@ class InteractiveTableWidget extends WidgetType {
 
   toDOM(view) {
     let grid = this.parse();
+    // Nothing is written back until something is typed. Passing through a table
+    // used to straighten its pipes.
+    let typed = false;
 
     const wrap = document.createElement("div");
     this.dom = wrap;
@@ -1212,7 +1264,7 @@ class InteractiveTableWidget extends WidgetType {
 
       if (event.key === "Escape") {
         event.preventDefault();
-        this.commit(view, grid);
+        if (typed) this.commit(view, grid);
         view?.focus();
         return;
       }
@@ -1281,6 +1333,7 @@ class InteractiveTableWidget extends WidgetType {
           cell.addEventListener("focusout", () => paintCell(cell, grid.rows[rowIndex][colIndex]));
           cell.addEventListener("input", () => {
             grid.rows[rowIndex][colIndex] = cell.textContent;
+            typed = true;
           });
           cell.addEventListener("keydown", (event) => onCellKeyDown(event, rowIndex, colIndex));
           // Multi-line paste would render a cell taller than its row and read
@@ -1309,7 +1362,7 @@ class InteractiveTableWidget extends WidgetType {
     // Commit whatever is on screen when editing stops for any reason — blur,
     // clicking another part of the document, switching notes.
     wrap.addEventListener("focusout", (event) => {
-      if (!wrap.contains(event.relatedTarget)) this.commit(view, grid);
+      if (typed && !wrap.contains(event.relatedTarget)) this.commit(view, grid);
     });
 
     // Pick up a caret position parked by the toolbar edit that rebuilt us.
@@ -2200,7 +2253,9 @@ function updateField(value, tr) {
       }));
     }
     const dirtyFrom = head > 0 ? next[head - 1].to + 1 : 0;
-    const dirtyTo = tail > 0 ? next[next.length - tail].from - 1 : doc.length;
+    // To the start of the next block's *line*: an indented one is drawn from there.
+    const dirtyTo =
+      tail > 0 ? Math.max(0, doc.lineAt(next[next.length - tail].from).from - 1) : doc.length;
     windows.push({ from: dirtyFrom, to: dirtyTo, range: [head, next.length - tail] });
     blocks = next;
   }

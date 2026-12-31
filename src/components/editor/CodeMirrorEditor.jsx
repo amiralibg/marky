@@ -72,6 +72,8 @@ const CodeMirrorEditor = forwardRef(
       onDocChange = null,
       // Which document this is. A new key brings its own editor state.
       docKey = null,
+      // The key this same document had a moment ago, when it was just renamed.
+      docKeyWas = null,
       onChange,
       onVimModeChange,
       onSelectionChange,
@@ -113,8 +115,13 @@ const CodeMirrorEditor = forwardRef(
     // someone has asked for it.
     const readValue = () => {
       const text = (getValue ? getValue() : value) || "";
-      return lineSeparator || !text.includes("\r") ? text : text.replace(/\r\n?/g, "\n");
+      return text.includes("\r") ? text.replace(/\r\n?/g, "\n") : text;
     };
+    // Inside the editor a line always ends in "\n", whatever the file uses: every
+    // edit made in code is written that way. The file's own line break goes back
+    // in where the text leaves.
+    const lineSeparatorRef = useRef(lineSeparator);
+    lineSeparatorRef.current = lineSeparator;
     const readValueRef = useRef(readValue);
     readValueRef.current = readValue;
     const docKeyRef = useRef(null);
@@ -265,10 +272,13 @@ const CodeMirrorEditor = forwardRef(
         placeholderText: placeholder,
         onUpdate: (state) => {
           if (suppressOnChangeRef.current) return;
-          // `sliceDoc` joins lines with the document's own line break, so a
-          // CRLF file stays one.
-          if (docChangeListenerRef.current) docChangeListenerRef.current(() => state.sliceDoc());
-          else updateListenerRef.current?.(state.sliceDoc());
+          const read = () => {
+            const text = state.doc.toString();
+            const lineBreak = lineSeparatorRef.current;
+            return lineBreak ? text.replace(/\n/g, lineBreak) : text;
+          };
+          if (docChangeListenerRef.current) docChangeListenerRef.current(read);
+          else updateListenerRef.current?.(read());
         },
         onVimModeChange: (vimStatus) => {
           if (
@@ -300,7 +310,6 @@ const CodeMirrorEditor = forwardRef(
         onNavigateWikiLink: (target, event) => navigateWikiLinkRef.current?.(target, event),
         onOpenExternal: (href) => openExternalRef.current?.(href),
         language,
-        lineSeparator,
         textDirection,
         htmlLangExtension:
           language === "html" && cachedHtmlModule
@@ -392,7 +401,6 @@ const CodeMirrorEditor = forwardRef(
       autoHeight,
       language,
       htmlReady,
-      lineSeparator,
       textDirection,
     ]);
 
@@ -459,6 +467,10 @@ const CodeMirrorEditor = forwardRef(
       if (!view) return;
       const text = readValueRef.current();
 
+      if (docKeyWas && docKeyWas === docKeyRef.current) {
+        editorStates.delete(docKeyWas);
+        docKeyRef.current = docKey;
+      }
       if (docKeyRef.current !== docKey) {
         storeEditorState(docKeyRef.current, view.state);
         docKeyRef.current = docKey;
@@ -475,11 +487,7 @@ const CodeMirrorEditor = forwardRef(
       try {
         // Only what differs, so the cursor and the scroll position hold when a
         // file is edited elsewhere while it is open here.
-        view.dispatch({
-          changes: lineSeparator
-            ? { from: 0, to: view.state.doc.length, insert: text }
-            : minimalChange(current, text),
-        });
+        view.dispatch({ changes: minimalChange(current, text) });
       } finally {
         suppressOnChangeRef.current = false;
       }

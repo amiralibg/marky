@@ -1,3 +1,4 @@
+import { noteRenamed } from "../utils/noteIdentity";
 import { create } from "zustand";
 import { persist, createJSONStorage } from "zustand/middleware";
 import {
@@ -589,7 +590,7 @@ const reserveUniqueName = (baseName, reservedNames) => {
 const pendingWriteTimers = new Map();
 const pendingMetadataTimers = new Map();
 
-const scheduleMetadataUpdate = (noteId, content) => {
+const scheduleMetadataUpdate = (noteId) => {
   const existing = pendingMetadataTimers.get(noteId);
   if (existing) {
     clearTimeout(existing);
@@ -598,7 +599,7 @@ const scheduleMetadataUpdate = (noteId, content) => {
   const timer = setTimeout(() => {
     try {
       const state = useNotesStore.getState();
-      state.updateNoteMetadata(noteId, content);
+      state.updateNoteMetadata(noteId);
     } catch (error) {
       console.error("Failed to update note metadata:", error);
     } finally {
@@ -767,6 +768,38 @@ const scheduleAutoSave = (noteId, filePath) => {
   }, getAutosaveDelay());
 
   pendingWriteTimers.set(key, timer);
+};
+
+/**
+ * Write whatever is unsaved in these notes and in the notes inside these
+ * folders, before something reads them back from disk. A failed write throws,
+ * which stops the rename or move that asked, with nothing lost.
+ *
+ * `afterMoveTo` is for the moment the file already has its new name: letters
+ * typed while the disk was busy go to where the note is now.
+ */
+const settleUnsaved = async (ids, { afterMoveTo = null } = {}) => {
+  drainPendingEditorEdits();
+  const { items, dirtyNoteIds, saveNoteToDisk } = useNotesStore.getState();
+  const dirty = new Set(dirtyNoteIds);
+  for (const id of new Set(ids)) {
+    const item = items.find((entry) => entry.id === id);
+    if (!item) continue;
+    if (afterMoveTo) {
+      if (!dirty.has(id)) continue;
+      cancelPendingNoteWrite(item.filePath);
+      await writeMarkdownFileOnDisk(afterMoveTo, item.content || "");
+      removeDraftCacheEntry(item.filePath);
+      continue;
+    }
+    const folder = item.type === "folder" ? `${normalizePath(item.filePath)}/` : null;
+    for (const note of items) {
+      if (note.type !== "note" || !note.filePath || !dirty.has(note.id)) continue;
+      if (note.id === id || (folder && normalizePath(note.filePath).startsWith(folder))) {
+        await saveNoteToDisk(note.id, { forceSnapshot: true });
+      }
+    }
+  }
 };
 
 const cancelAllPendingMetadataUpdates = () => {
@@ -1514,6 +1547,7 @@ const useNotesStore = create(
 
       updateNote: (noteId, content) => {
         // PERFORMANCE: Update content immediately WITHOUT expensive metadata extraction
+        if (!get().items.some((item) => item.id === noteId && item.type === "note")) return;
         set((current) => {
           // Mark note as dirty (has unsaved changes)
           const dirtyNoteIds = current.dirtyNoteIds.includes(noteId)
@@ -1536,8 +1570,6 @@ const useNotesStore = create(
             // Queued from inside `set` so the scheduler always sees the content
             // it is about to write already in the store.
             scheduleAutoSave(noteId, nextNote.filePath);
-          } else if (nextNote) {
-            materializeScratchNote(noteId);
           }
 
           return {
@@ -1546,17 +1578,24 @@ const useNotesStore = create(
           };
         });
 
+        // After the text is in the store: this asks whether there is anything to
+        // keep yet, and used to look a moment too early.
+        const written = get().items.find((item) => item.id === noteId);
+        if (written && !written.filePath) materializeScratchNote(noteId);
+
         // Debounce expensive metadata extraction (tags, links)
-        scheduleMetadataUpdate(noteId, content);
+        scheduleMetadataUpdate(noteId);
       },
 
-      updateNoteMetadata: (noteId, content) => {
+      // Reads the note as it is now. This runs a second after typing stops, and
+      // the text may have changed on disk in the meantime.
+      updateNoteMetadata: (noteId) => {
         // This does the expensive regex operations, called after typing stops
         set((current) => {
           const at = current.items.findIndex((item) => item.id === noteId && item.type === "note");
           if (at === -1) return {};
           const items = current.items.slice();
-          items[at] = recalculateNoteMetadata({ ...items[at], content });
+          items[at] = recalculateNoteMetadata(items[at]);
           carryVaultIndexes(current.items, items, current.items[at], items[at]);
           return { items };
         });
@@ -1582,7 +1621,13 @@ const useNotesStore = create(
 
         const key = normalizePath(note.filePath);
         const existing = inFlightSaves.get(key);
-        if (existing) return existing;
+        if (existing) {
+          await existing;
+          // The write under way carried the text it started with. Anything
+          // typed since still has to be written.
+          if (!get().dirtyNoteIds.includes(noteId)) return true;
+          return get().saveNoteToDisk(noteId, { forceSnapshot });
+        }
 
         const pending = (async () => {
           try {
@@ -1592,6 +1637,14 @@ const useNotesStore = create(
             // inside, except at the boundaries that are worth a snapshot on
             // their own: leaving the note, closing it, an explicit save.
             addNoteHistorySnapshot(note.filePath, note.content, { force: forceSnapshot });
+
+            // Typed on while the file was being written: what is on disk is not
+            // the note any more, so it stays unsaved and keeps its draft.
+            const latest = get().items.find((item) => item.id === noteId);
+            if (latest && latest.content !== note.content) {
+              set({ saveError: null, lastSavedAt: new Date().toISOString() });
+              return true;
+            }
 
             // Clear dirty state for this note
             set((current) => ({
@@ -1671,6 +1724,7 @@ const useNotesStore = create(
           moveNoteHistory(existing.filePath, filePath);
         }
 
+        if (state.currentNoteId === noteId) noteRenamed(noteId, replacementId);
         set((state) => {
           const items = state.items.map((item) =>
             item.id === noteId && item.type === "note"
@@ -1743,6 +1797,17 @@ const useNotesStore = create(
           const shouldRewriteLinks =
             useSettingsStore.getState().autoUpdateLinksOnRename !== false &&
             buildNoteLinkKey(oldNoteName) !== buildNoteLinkKey(newNoteName);
+          // The vault is read back from disk after the rename, so whatever has
+          // not been written by then is gone: this note's edits, and those of
+          // every note whose links are about to be rewritten.
+          await settleUnsaved([
+            itemId,
+            ...(shouldRewriteLinks
+              ? get()
+                  .getBacklinks(itemId)
+                  .map((note) => note.id)
+              : []),
+          ]);
           const linkingNotes = shouldRewriteLinks ? get().getBacklinks(itemId) : [];
 
           const newPath = await renameEntryOnDisk(item.filePath, fileName);
@@ -1767,6 +1832,8 @@ const useNotesStore = create(
             }
           }
 
+          await settleUnsaved([itemId], { afterMoveTo: newPath });
+          if (get().currentNoteId === itemId) noteRenamed(itemId, buildId("note", newPath));
           await get().refreshRootFromDisk({
             ensureExpandedPath: parentPath,
             focusPath: newPath,
@@ -1788,6 +1855,7 @@ const useNotesStore = create(
 
           set({ currentNoteId: buildId("note", newPath) });
         } else {
+          await settleUnsaved([itemId]);
           const newPath = await renameEntryOnDisk(item.filePath, trimmed);
 
           await get().refreshRootFromDisk({
@@ -1991,7 +2059,12 @@ const useNotesStore = create(
           }
         }
 
+        await settleUnsaved([itemId]);
         const newPath = await moveEntryOnDisk(item.filePath, targetPath);
+        if (item.type === "note") {
+          await settleUnsaved([itemId], { afterMoveTo: newPath });
+          if (get().currentNoteId === itemId) noteRenamed(itemId, buildId("note", newPath));
+        }
 
         await get().refreshRootFromDisk({
           ensureExpandedPath: targetPath,
@@ -2034,6 +2107,7 @@ const useNotesStore = create(
             : null;
         if (!targetPath) return [];
 
+        await settleUnsaved(itemIds);
         const movedIds = [];
         for (const id of itemIds) {
           const item = state.items.find((entry) => entry.id === id);

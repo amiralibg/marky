@@ -32,7 +32,9 @@ import { detectDocumentDirection, resolvePropertiesDirection } from "../../utils
 import { isExternalUrl } from "../../utils/sanitizeHtml";
 import { openExternalUrl } from "../../utils/htmlDocuments";
 import { resolveNoteHref } from "../../utils/noteLinks";
-import { toggleTask } from "../../utils/taskList";
+import { usesCrlf } from "../../utils/lineBreaks";
+import { takeNoteRename } from "../../utils/noteIdentity";
+import { toggleTaskAt } from "../../utils/taskList";
 import { slugify } from "../../utils/slugify";
 import { countWords } from "../../utils/workspaceStats";
 import { getNoteProperties } from "../../utils/frontmatter";
@@ -79,7 +81,8 @@ const renderDiagrams = async (nodes) => {
   }
 };
 
-const TASK_BOX = 'input[type="checkbox"]:not(.md-task-custom)';
+// Boxes that stand for a task in this note, not in one embedded in it.
+const TASK_BOX = 'input[type="checkbox"][data-task-line]';
 
 const countLines = (text) => text.split("\n").length;
 
@@ -97,9 +100,6 @@ const VIEW_MODE_OPTIONS = [
     icon: "M3 5.5c3-1 6-1 9 1 3-2 6-2 9-1v13c-3-1-6-1-9 1-3-2-6-2-9-1zM12 6.5v13",
   },
 ];
-
-// A file that ends every line with CRLF keeps doing so when it is edited.
-const usesCrlf = (text) => text.includes("\r\n") && !/(?:^|[^\r])\n/.test(text);
 
 /**
  * Where each note was last being read, so opening it again, or switching
@@ -199,7 +199,11 @@ const MarkdownEditor = forwardRef((props, ref) => {
   }, []);
   // Which note the text belongs to, and a counter that moves when the text was
   // changed from outside the editor, which is the editor's cue to take it.
-  const [source, setSource] = useState({ noteId: currentNoteId, version: 0 });
+  const [source, setSource] = useState({
+    noteId: currentNoteId,
+    version: 0,
+    renamedFrom: null,
+  });
   // The text a moment after typing stops: for the outline, the counts and Read.
   const [debouncedMarkdown, setDebouncedMarkdown] = useState(() => textRef.current.text);
   const loadText = useCallback((text, noteId) => {
@@ -207,6 +211,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
     setSource((prev) => ({
       noteId: noteId === undefined ? prev.noteId : noteId,
       version: prev.version + 1,
+      renamedFrom: null,
     }));
     setDebouncedMarkdown(text);
   }, []);
@@ -477,7 +482,25 @@ const MarkdownEditor = forwardRef((props, ref) => {
   }, [searchMatches, nextMatch, previousMatch, clearSearch]);
 
   useEffect(() => {
-    // Clear pending update when switching notes
+    const leaving = source.noteId;
+    if (leaving && takeNoteRename(leaving, currentNoteId)) {
+      // The same note under a new name or path. The editor keeps what it holds,
+      // which can be ahead of the store by the last few letters.
+      const position = readingPositions.get(leaving);
+      if (position) rememberPosition(currentNoteId, position);
+      setSource((prev) => ({ ...prev, noteId: currentNoteId, renamedFrom: leaving }));
+      if (updateTimerRef.current) clearTimeout(updateTimerRef.current);
+      updateTimerRef.current = null;
+      localEditPendingRef.current = false;
+      localEditNoteIdRef.current = null;
+      if (readText() !== (getCurrentNote()?.content || "")) scheduleTextSync();
+      return;
+    }
+
+    // Another note. Letters typed in the last moment belong to the one being
+    // left, whichever way it was left.
+    const unsent = localEditPendingRef.current ? localEditNoteIdRef.current : null;
+    if (unsent && unsent !== currentNoteId) updateNote(unsent, readText());
     if (updateTimerRef.current) {
       clearTimeout(updateTimerRef.current);
       updateTimerRef.current = null;
@@ -813,22 +836,26 @@ const MarkdownEditor = forwardRef((props, ref) => {
     const container = previewRef.current;
     const pane = previewPaneRef.current;
     if (viewMode !== "read" || !container || !pane) return;
+    // The text itself, not the copy that follows it after a pause: someone who
+    // types and turns to Read at once wants to read what they typed.
+    const text = readText();
     const key = [source.noteId, currentNoteFilePath, rootFolderPath, effectiveTextDirection].join(
       "\u0000"
     );
     const running = previewJobRef.current;
     // The page already says this: a task ticked on it, or an unrelated render.
     if (running?.container === container && running.key === key) {
-      if (running.text === debouncedMarkdown) return;
+      if (running.text === text) return;
     }
     if (running) cancelAnimationFrame(running.frame);
 
     try {
       const saved = readingPositions.get(source.noteId);
       const line = saved?.top > 0 ? saved.line : 1;
-      const { pieces, render } = startMarkdownRender(debouncedMarkdown, {
+      const { pieces, render } = startMarkdownRender(text, {
         textDirection: effectiveTextDirection,
         pieceSize: PIECE_SIZE,
+        taskLines: true,
       });
       let first = 0;
       while (first < pieces.length - 1 && pieces[first + 1].line <= line) first += 1;
@@ -837,7 +864,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
       const job = {
         container,
         key,
-        text: debouncedMarkdown,
+        text,
         render,
         marks,
         first,
@@ -849,7 +876,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
       if (first + 1 < pieces.length) insertPiece(first + 1);
 
       if (line > 1) {
-        const last = pieces[first + 2]?.line ?? countLines(debouncedMarkdown);
+        const last = pieces[first + 2]?.line ?? countLines(text);
         const landmarks = landmarksOf(container, last);
         landmarks[0].line = pieces[first].line;
         const y = interpolate(landmarks, "line", "y", line);
@@ -882,6 +909,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
     rootFolderPath,
     effectiveTextDirection,
     insertPiece,
+    readText,
   ]);
 
   // A layout effect, so that leaving Read mode ends its job before a new visit
@@ -921,18 +949,15 @@ const MarkdownEditor = forwardRef((props, ref) => {
     (event) => {
       const box = event.target;
       if (!box?.matches?.(TASK_BOX)) return;
-      // Tasks are found by counting, so all of them have to be on the page.
-      finishPreview();
-      const boxes = previewRef.current?.querySelectorAll(TASK_BOX) ?? [];
-      const index = [...boxes].indexOf(box);
-      if (index < 0) return;
-      const next = toggleTask(readText(), index);
+      const text = readText();
+      const next = toggleTaskAt(text, Number(box.dataset.taskLine), box.checked);
+      if (next === text) return;
       // The page already shows the tick, so there is nothing to draw again.
       if (previewJobRef.current) previewJobRef.current.text = next;
       loadText(next);
       scheduleTextSync();
     },
-    [loadText, readText, scheduleTextSync, finishPreview]
+    [loadText, readText, scheduleTextSync]
   );
 
   // A native listener: React only reports changes of inputs it rendered.
@@ -1112,7 +1137,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
         return;
       }
 
-      const plainLink = target.closest("a[href]:not([data-wikilink-target])");
+      const plainLink = target.closest("[href]:not([data-wikilink-target])");
       if (plainLink) {
         event.preventDefault();
         event.stopPropagation();
@@ -1157,11 +1182,8 @@ const MarkdownEditor = forwardRef((props, ref) => {
     (header) => {
       // Scroll editor to the header line
       if (editorRef.current) {
-        const lines = readText().split("\n");
-        let position = 0;
-        for (let i = 0; i < header.line - 1 && i < lines.length; i++) {
-          position += lines[i].length + 1; // +1 for newline
-        }
+        const doc = editorRef.current.getView()?.state.doc;
+        const position = doc ? doc.line(Math.min(Math.max(1, header.line), doc.lines)).from : 0;
         editorRef.current.scrollToPosition(position);
       }
 
@@ -1582,6 +1604,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
                 <CodeMirrorEditor
                   ref={editorRef}
                   docKey={source.noteId}
+                  docKeyWas={source.renamedFrom}
                   getValue={readText}
                   valueVersion={source.version}
                   onDocChange={handleDocChange}
