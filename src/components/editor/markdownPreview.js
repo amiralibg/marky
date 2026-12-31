@@ -9,7 +9,7 @@ import { detectBaseDirection, detectDocumentDirection } from "../../utils/bidi";
 import { applyTextDirection, isolateCodeHtml, numeralStyle } from "../../utils/bidiDom";
 import { sanitizeToFragment } from "../../utils/sanitizeHtml";
 import { BLOCK_MATH_RE, INLINE_MATH_RE, renderMath } from "../../utils/math";
-import { markTaskLines, placeTaskLines } from "../../utils/taskList";
+import { dropTaskLines, markTaskLines, placeTaskLines } from "../../utils/taskList";
 import { parseFenceInfo, splitHighlightedLines } from "../../utils/codeFence";
 import {
   isAudioPath,
@@ -867,6 +867,13 @@ const lexBody = (previewMarkdown) => {
   }
 
   const tokensWithBlankLines = insertBlankLineSpacers(tokens);
+
+  // Code and formulas are rendered from their own text, by something that would
+  // take a task's number for part of it.
+  marked.walkTokens(tokensWithBlankLines, (token) => {
+    if (token.type === "code" && token.text) token.text = dropTaskLines(token.text);
+    if (token.tex) token.tex = dropTaskLines(token.tex);
+  });
 
   // Run the registered `walkTokens` hooks — the wikilink resolver above, and
   // whatever the extensions installed. `marked.parse()` does this; `lexer` +

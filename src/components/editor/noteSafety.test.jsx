@@ -22,6 +22,12 @@ const move = (from, to) => {
   return to;
 };
 let slowWrite = null;
+// How long the disk takes over anything, in milliseconds.
+let lag = () => 0;
+const wait = () => {
+  const ms = lag();
+  return ms ? new Promise((resolve) => setTimeout(resolve, ms)) : undefined;
+};
 
 vi.mock("../../utils/fileSystem", () => ({
   readMarkdownFile: vi.fn(async (path) => disk.get(path)),
@@ -30,23 +36,41 @@ vi.mock("../../utils/fileSystem", () => ({
     put(`${folder}/${name}`, text);
     return `${folder}/${name}`;
   }),
-  renameEntryOnDisk: vi.fn(async (path, name) => move(path, path.replace(/[^/]*$/, name))),
+  renameEntryOnDisk: vi.fn(async (path, name) => {
+    await wait();
+    const done = move(path, path.replace(/[^/]*$/, name));
+    await wait();
+    return done;
+  }),
   deleteEntryOnDisk: vi.fn(),
-  moveEntryOnDisk: vi.fn(async (path, folder) => move(path, `${folder}/${path.split("/").pop()}`)),
-  readWorkspaceFiles: vi.fn(async () => [
-    { path: "/v/Sub", name: "Sub", is_dir: true, modified: 0, size: 0, content: null },
-    ...[...disk].map(([path, content]) => ({
+  moveEntryOnDisk: vi.fn(async (path, folder) => {
+    await wait();
+    const done = move(path, `${folder}/${path.split("/").pop()}`);
+    await wait();
+    return done;
+  }),
+  readWorkspaceFiles: vi.fn(async (_root, _ignore, known = []) => {
+    const files = [...disk].map(([path, content]) => ({
       path,
       name: path.split("/").pop(),
       is_dir: false,
       modified: stamp.get(path),
       size: content.length + 1,
-      content,
-    })),
-  ]),
+      content: known.some((file) => file.path === path && file.modified === stamp.get(path))
+        ? null
+        : content,
+    }));
+    // Read now, delivered later: what a save does in between is not in it.
+    await wait();
+    return [
+      { path: "/v/Sub", name: "Sub", is_dir: true, modified: 0, size: 0, content: null },
+      ...files,
+    ];
+  }),
   scanWorkspaceAttachments: vi.fn(async () => []),
   writeMarkdownFileOnDisk: vi.fn(async (path, text) => {
     if (slowWrite) await slowWrite;
+    await wait();
     put(path, text);
   }),
   saveMarkdownFile: vi.fn(),
@@ -92,6 +116,7 @@ beforeEach(async () => {
   vi.useFakeTimers();
   disk.clear();
   slowWrite = null;
+  lag = () => 0;
   put("/v/A.md", "note A");
   put("/v/B.md", "note B");
   put("/v/Win.md", "line one\r\nline two\r\nline three\r\n");
@@ -224,6 +249,50 @@ describe("the same note under a new name", () => {
 });
 
 describe("the disk", () => {
+  it("does not go back to an older copy when a scan and a save overlap", async () => {
+    toEnd();
+    type(" one");
+    await tick(2400);
+    let scanned;
+    lag = () => 50;
+    act(() => {
+      scanned = store().refreshRootFromDisk({ silent: true });
+    });
+    lag = () => 0;
+    type(" two");
+    await act(async () => {
+      await store().flushAllPendingSaves();
+    });
+    await tick(100);
+    await act(async () => scanned);
+    await open("/v/B.md");
+    await open("/v/A.md");
+    await tick(5000);
+    expect(shown()).toBe("note A one two");
+    expect(disk.get("/v/A.md")).toBe("note A one two");
+  });
+
+  it("keeps an HTML document's unsaved edits through a rename", async () => {
+    useSettingsStore.setState({ saveMode: "manual" });
+    put("/v/P.html", "<p>a</p>");
+    await act(async () => {
+      await store().refreshRootFromDisk({ silent: true });
+    });
+    await open("/v/P.html");
+    act(() => store().updateNote(idOf("/v/P.html"), "<p>LONG a</p>"));
+    lag = () => 5;
+    let done;
+    act(() => {
+      done = store().renameItem(idOf("/v/P.html"), "Q");
+    });
+    await tick(400);
+    await act(async () => done);
+    await tick(400);
+    expect(disk.get("/v/Q.html")).toBe("<p>LONG a</p>");
+    expect(store().getCurrentNote().content).toBe("<p>LONG a</p>");
+    expect(disk.has("/v/P.html")).toBe(false);
+  });
+
   it("keeps Windows line endings, and edits between them", async () => {
     await open("/v/Win.md");
     act(() => {

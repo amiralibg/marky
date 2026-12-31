@@ -234,7 +234,8 @@ const patchRawFrontmatter = (rawFrontmatter, updates) => {
       if (updateKeys.has(lower)) {
         // Consume any indented continuation lines belonging to this key
         i++;
-        while (i < lines.length && (/^\s+-\s/.test(lines[i]) || /^\s+\S/.test(lines[i]))) {
+        // (a list may also stand at the margin, which YAML allows)
+        while (i < lines.length && (/^\s*-(?:\s|$)/.test(lines[i]) || /^\s+\S/.test(lines[i]))) {
           i++;
         }
         const { key, value } = updateKeys.get(lower);

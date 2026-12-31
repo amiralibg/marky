@@ -1,6 +1,5 @@
 import { parseFrontmatter } from "./frontmatter";
 
-const FENCE = /^\s*(?:>\s*)*(`{3,}|~{3,})/;
 const TASK = /^(\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+\[)([ xX])(\] )/;
 
 /**
@@ -33,18 +32,10 @@ export function markTaskLines(markdown) {
     hasFrontmatter && markdown.endsWith(body)
       ? markdown.slice(0, markdown.length - body.length).split("\n").length - 1
       : 0;
-  let fence = null;
   return markdown
     .split("\n")
     .map((text, i) => {
       if (i < skipped) return text;
-      const mark = FENCE.exec(text)?.[1];
-      if (mark) {
-        if (!fence) fence = mark;
-        else if (mark[0] === fence[0] && mark.length >= fence.length) fence = null;
-        return text;
-      }
-      if (fence) return text;
       return text.replace(TASK, (head) => `${head}${OPEN}${i + 1}${CLOSE} `);
     })
     .join("\n");
@@ -52,6 +43,9 @@ export function markTaskLines(markdown) {
 
 const BOX = new RegExp(`<input([^>]*type="checkbox"[^>]*)>\\s*${OPEN}(\\d+)${CLOSE} ?`, "g");
 const LEFTOVER = new RegExp(`${OPEN}\\d+${CLOSE} ?`, "g");
+
+/** Take the numbers out of text that turned out not to be a task. */
+export const dropTaskLines = (text) => (text.includes(OPEN) ? text.replace(LEFTOVER, "") : text);
 
 /** Move the numbers from the text onto the checkboxes, in rendered HTML. */
 export const placeTaskLines = (html) =>

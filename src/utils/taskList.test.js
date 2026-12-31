@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { markTaskLines, placeTaskLines, toggleTaskAt } from "./taskList";
+import { dropTaskLines, markTaskLines, placeTaskLines, toggleTaskAt } from "./taskList";
 
 const note = "---\nx: 1\n---\n- [ ] one\n```\n- [ ] example\n```\n> 1. [x] two";
 
@@ -26,6 +26,6 @@ describe("task lines in rendered HTML", () => {
     expect(placeTaskLines(`<li><input type="checkbox"> ${text}a</li><p>${text}b</p>`)).toBe(
       '<li><input type="checkbox" data-task-line="1"> a</li><p>b</p>'
     );
-    expect(markTaskLines(note).split("\n")[5]).toBe("- [ ] example");
+    expect(dropTaskLines(markTaskLines(note))).toBe(note);
   });
 });

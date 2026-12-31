@@ -3,6 +3,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import CodeMirrorEditor from "./editor/CodeMirrorEditor";
+import { usesCrlf } from "../utils/lineBreaks";
 import { isExternalUrl } from "../utils/sanitizeHtml";
 import { openExternalUrl } from "../utils/htmlDocuments";
 import EditorScrollFade from "./editor/EditorScrollFade";
@@ -440,6 +441,7 @@ const NoteWindow = ({ filePath }) => {
             ref={editorRef}
             value={content}
             onChange={handleChange}
+            lineSeparator={usesCrlf(content || "") ? "\r\n" : null}
             placeholder="Write markdown…"
             className="w-full"
             autoHeight

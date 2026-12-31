@@ -493,7 +493,10 @@ const MarkdownEditor = forwardRef((props, ref) => {
       updateTimerRef.current = null;
       localEditPendingRef.current = false;
       localEditNoteIdRef.current = null;
-      if (readText() !== (getCurrentNote()?.content || "")) scheduleTextSync();
+      // An HTML document has an editor of its own; the copy held here is old.
+      const note = getCurrentNote();
+      if (isHtmlDocument(note)) loadText(note.content || "", currentNoteId);
+      else if (readText() !== (note?.content || "")) scheduleTextSync();
       return;
     }
 

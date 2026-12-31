@@ -143,6 +143,8 @@ const markDirection = (text) => {
   return mark === "\u200E" || mark === "\u2066" ? "ltr" : "rtl";
 };
 
+const PROSE_SAMPLE = 12000;
+
 /**
  * Drop what a reader does not read as prose: inline code, URLs, link targets,
  * maths and HTML tags. A Persian sentence about `npm run build` is a Persian
@@ -150,15 +152,17 @@ const markDirection = (text) => {
  */
 export function stripNonProse(text) {
   if (!text) return "";
+  // Enough to tell a language by, and a bound on what one odd line can cost.
+  if (text.length > PROSE_SAMPLE) return stripNonProse(text.slice(0, PROSE_SAMPLE));
   // Nothing to strip in the common case, and this runs per line.
   if (!/[`<$\]]|:\/\//.test(text)) return text;
   return text
-    .replace(/(`+)[^`][\s\S]*?\1/g, " ")
-    .replace(/\]\([^)\s]*(?:\s+"[^"]*")?\)/g, "] ")
-    .replace(/\[\[[^\]|]*\|/g, "[[")
-    .replace(/<\/?[a-zA-Z][^>]*>/g, " ")
+    .replace(/(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/g, " ")
+    .replace(/\]\([^()\s]*(?:\([^()\s]*\)[^()\s]*)?(?:\s+"[^"]*")?\)/g, "] ")
+    .replace(/\[\[[^[\]|]*\|/g, "[[")
+    .replace(/<\/?[a-zA-Z][^<>]*>/g, " ")
     .replace(/\$\$?[^$\n]+\$\$?/g, " ")
-    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s)\]»]+/gi, " ");
+    .replace(/(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,30}:\/\/[^\s)\]»]+/gi, " ");
 }
 
 /**

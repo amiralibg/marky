@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { renderMarkdownPreview } from "./markdownPreview";
+import { resolveTextDirection } from "../../utils/bidi";
+import { tidyPersian } from "../../utils/tidyPersian";
+import { renderMarkdownPreview, startMarkdownRender } from "./markdownPreview";
 import {
   buildImageMarkdown,
   setAttachmentContext,
@@ -223,6 +225,8 @@ describe("untrusted notes", () => {
         '<iframe class="md-pdf-frame" src="//evil.example/x.pdf"></iframe>',
         "",
         '<iframe class="md-pdf-frame" src="/local.html"></iframe>',
+        "",
+        '<iframe class="md-pdf-frame" src="/\\evil.example/x.pdf"></iframe>',
       ].join("\n")
     );
     expect(html).not.toMatch(/evil\.example|<iframe|<area/);
@@ -266,5 +270,29 @@ describe("fenced code", () => {
     const html = renderMarkdownPreview('```js\nconst سلام = "درود دنیا";\n```');
     expect(html).toContain('<bdi dir="rtl">سلام</bdi>');
     expect(html).toContain('<bdi dir="rtl">درود دنیا</bdi>');
+  });
+});
+
+describe("odd notes", () => {
+  it("does not freeze on long unbroken lines", () => {
+    const start = performance.now();
+    for (const piece of ["a", "a.", "[[", "](", "<a", "`", "$", "-"]) {
+      const line = piece.repeat(Math.ceil(60000 / piece.length));
+      tidyPersian(`سلام ${line}`);
+      resolveTextDirection(`سلام ${line}`);
+    }
+    expect(performance.now() - start).toBeLessThan(3000);
+  });
+
+  it("numbers no task inside code, wherever the fence stands", () => {
+    const { pieces, render } = startMarkdownRender(
+      "- ```js\n  - [ ] in code\n  ```\n\n```x``` text\n\n- [ ] real\n",
+      { taskLines: true, pieceSize: 4000 }
+    );
+    const holder = document.createElement("div");
+    pieces.forEach((_, i) => holder.append(render(i)));
+    expect(holder.querySelector("pre").textContent).toBe("- [ ] in code");
+    expect(holder.querySelector("[data-task-line]").dataset.taskLine).toBe("7");
+    expect(holder.textContent).not.toMatch(/[\uE000\uE001]/);
   });
 });

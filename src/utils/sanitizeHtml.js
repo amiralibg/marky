@@ -36,15 +36,27 @@ const CONFIG = {
 const XHTML = "http://www.w3.org/1999/xhtml";
 let purifier = null;
 
+/** Judged as the browser will resolve it, not by how it is spelled. */
+const isLocalPdf = (src) => {
+  try {
+    const url = new URL(src || "", window.location.href);
+    const local =
+      url.protocol === "asset:" ||
+      url.hostname === "asset.localhost" ||
+      url.origin === window.location.origin;
+    return local && /\.pdf$/i.test(url.pathname);
+  } catch {
+    return false;
+  }
+};
+
 const getPurifier = () => {
   if (purifier) return purifier;
   purifier = DOMPurify(window);
   purifier.addHook("uponSanitizeElement", (node, data) => {
     // The only frame Marky draws is its own PDF viewer, over a local file.
     if (data.tagName !== "iframe") return;
-    const local = /^(?:asset:|https?:\/\/asset\.localhost\/|\/(?!\/))[^?#]*\.pdf(?:[?#]|$)/i.test(
-      node.getAttribute?.("src") || ""
-    );
+    const local = isLocalPdf(node.getAttribute?.("src"));
     if (!local || !node.classList?.contains("md-pdf-frame")) node.remove();
   });
   purifier.addHook("afterSanitizeAttributes", (node) => {
