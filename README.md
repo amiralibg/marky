@@ -119,7 +119,11 @@ The same note in source view and reading view — Mermaid diagrams and KaTeX mat
 - Wiki-link autocomplete and broken-link note creation flow
 - Table of contents panel for headings
 - Focus mode (distraction-free writing)
-- Automatic BiDi/RTL rendering for mixed-language notes
+- BiDi/RTL that reads the sentence, not just its first letter: a Persian line that opens with `React` is still Persian, lists and tables keep one side, and code never flips
+- Flip a paragraph's direction with `Cmd/Ctrl+Shift+D`, and tidy Persian typing (half-spaces, ي/ك, punctuation) from the command palette
+- Hover a wiki link to read the note behind it
+- Fenced code titles, marked lines and line numbers: ` ```js title="app.js" {2,4-6} showLineNumbers `
+- Every note keeps its own undo history, cursor and reading position
 
 ### Discovery and navigation
 
@@ -145,7 +149,7 @@ The same note in source view and reading view — Mermaid diagrams and KaTeX mat
 - Desktop runtime: Tauri 2 (Rust backend)
 - State: Zustand
 - Editor: CodeMirror 6 (+ Vim mode via `@replit/codemirror-vim`)
-- Markdown rendering: `marked` + extensions
+- Markdown rendering: `marked` + extensions, made safe with DOMPurify
 - Search: Fuse.js
 - Diagrams: Mermaid
 - Math: KaTeX
@@ -257,6 +261,7 @@ pnpm tauri:build
 - `Cmd/Ctrl+S`: Save note
 - `Cmd/Ctrl+B`: Toggle sidebar
 - `Cmd/Ctrl+W`: Close tab
+- `Cmd/Ctrl+Shift+D`: Flip paragraph direction (RTL / LTR)
 - `Cmd/Ctrl+1/2/3`: Editor / Split / Preview views
 - `Cmd/Ctrl+Plus` / `Cmd/Ctrl+Minus`: Larger / smaller app text (`Cmd/Ctrl+0` resets)
 

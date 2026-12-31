@@ -76,8 +76,10 @@ export function widgetSelectionHighlight() {
             this.sync();
           });
         };
+        // No first pass: asking the document what is selected makes the browser
+        // lay the page out there and then, in the middle of opening a note,
+        // and a view that has just been made has nothing selected in it.
         document.addEventListener("selectionchange", this.onSelectionChange);
-        this.sync();
       }
 
       sync() {

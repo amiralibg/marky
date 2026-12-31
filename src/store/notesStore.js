@@ -124,6 +124,7 @@ export const buildHtmlDocumentTemplate = (title) => {
 
 const stripCodeBlocks = (content) => {
   if (!content) return "";
+  if (!/[`%]/.test(content)) return content;
   // Remove fenced code blocks, inline code, and Obsidian %%comments%%
   let stripped = content.replace(/```[\s\S]*?```/g, "");
   stripped = stripped.replace(/`[^`\n]+`/g, "");
@@ -137,7 +138,7 @@ const INLINE_TAG_EXTRACT_RE = /(?:^|[\s([{،؛:])#([\p{L}\p{N}_/-]*\p{L}[\p{L}\p
 // Extract hashtags from markdown content
 const extractTags = (content) => {
   if (!content) return [];
-  const cleanContent = stripCodeBlocks(content);
+  const cleanContent = content.includes("#") ? stripCodeBlocks(content) : "";
   const tags = new Set();
   INLINE_TAG_EXTRACT_RE.lastIndex = 0;
   let match;
@@ -221,7 +222,7 @@ const buildNoteLinkKey = (name) => {
 };
 
 const extractWikiLinks = (content) => {
-  if (!content) return [];
+  if (!content || !content.includes("[[")) return [];
 
   const cleanContent = stripCodeBlocks(content);
   // Skip `![[...]]` embeds so embedded images/files are never counted as broken wikilinks.
@@ -338,6 +339,80 @@ const registerIndexKey = (index, key, kind, item, overwrite = false) => {
   index.set(key, entry);
 };
 
+/** Every key a wiki link can reach `item` by, its own name first. */
+const linkKeysOf = (item, normalizedRoot) => {
+  const bareKey = item.linkKey || buildNoteLinkKey(item.name);
+  const keys = [bareKey];
+  if (!item.filePath) return keys;
+  const normFile = normalizePath(item.filePath);
+  let rel = normFile;
+  if (normalizedRoot && normFile.toLowerCase().startsWith(`${normalizedRoot}/`)) {
+    rel = normFile.slice(normalizedRoot.length + 1);
+  }
+  // Relative vault path & suffix subpaths (`sub/note` for `a/b/sub/note`),
+  // which is how Obsidian writes `[[Folder/Sub/Note]]`.
+  const relNoExt = stripExtension(rel).toLowerCase();
+  if (relNoExt && relNoExt !== bareKey) {
+    keys.push(relNoExt);
+    const parts = relNoExt.split("/");
+    for (let s = 1; s < parts.length - 1; s++) keys.push(parts.slice(s).join("/"));
+  }
+  return keys;
+};
+
+const sameJson = (a, b) => a === b || JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+
+/**
+ * Carry the index over to `nextItems`, where `next` stands in for `previous`
+ * and says the same things about itself: only its text is new.
+ *
+ * Every pause in typing puts a new `items` array in the store. Rebuilding an
+ * index of the whole vault for it, backlinks and all, was most of what a pause
+ * cost in a large vault. When the note's name, place, links and aliases are
+ * unchanged the index is too, except for the object standing for that note.
+ */
+const carryVaultIndexes = (items, nextItems, previous, next) => {
+  const cached = vaultIndexCache.get(items);
+  if (!cached || !previous || !next) return;
+  if (
+    previous.id !== next.id ||
+    previous.type !== next.type ||
+    previous.name !== next.name ||
+    previous.linkKey !== next.linkKey ||
+    previous.filePath !== next.filePath ||
+    previous.parentId !== next.parentId ||
+    previous.order !== next.order ||
+    !Array.isArray(previous.links) ||
+    !sameJson(previous.links, next.links) ||
+    !sameJson(previous.properties?.aliases, next.properties?.aliases)
+  ) {
+    return;
+  }
+
+  const { indexes, rootFolderPath } = cached;
+  const swap = (list) => {
+    const at = list ? list.indexOf(previous) : -1;
+    if (at !== -1) list[at] = next;
+  };
+  indexes.itemById.set(next.id, next);
+  swap(indexes.childrenByParentId.get(next.parentId ?? null));
+
+  const normalizedRoot = rootFolderPath ? normalizePath(rootFolderPath).toLowerCase() : "";
+  const kind = documentKindOf(next) === "html" ? "html" : "markdown";
+  const aliases = Array.isArray(next.properties?.aliases) ? next.properties.aliases : [];
+  for (const key of [...linkKeysOf(next, normalizedRoot), ...aliases.map(buildNoteLinkKey)]) {
+    const entry = indexes.linkIndex.get(key);
+    if (entry?.[kind] === previous) entry[kind] = next;
+  }
+  for (const link of next.links) {
+    const target = resolveLink(indexes.linkIndex, link);
+    if (target) swap(indexes.backlinksById.get(target.id));
+  }
+  // The old array is on its way out; two arrays must not share one index.
+  vaultIndexCache.delete(items);
+  vaultIndexCache.set(nextItems, cached);
+};
+
 /**
  * Memoized O(N) vault index built ONCE per `items` array reference.
  * Gives O(1) lookups for:
@@ -381,27 +456,8 @@ export const getVaultIndexes = (items, rootFolderPath = null) => {
     if (item.type !== "note") continue;
     const kind = documentKindOf(item) === "html" ? "html" : "markdown";
 
-    // 1. Bare note name key
-    const bareKey = item.linkKey || buildNoteLinkKey(item.name);
-    registerIndexKey(linkIndex, bareKey, kind, item);
-
-    // 2. Relative vault path & suffix subpaths (supports Obsidian `[[Folder/Sub/Note]]`)
-    if (item.filePath) {
-      const normFile = normalizePath(item.filePath);
-      const normLower = normFile.toLowerCase();
-      let rel = normFile;
-      if (normalizedRoot && normLower.startsWith(`${normalizedRoot}/`)) {
-        rel = normFile.slice(normalizedRoot.length + 1);
-      }
-      const relNoExt = stripExtension(rel).toLowerCase();
-      if (relNoExt && relNoExt !== bareKey) {
-        registerIndexKey(linkIndex, relNoExt, kind, item);
-        // Also index suffix subpaths (`sub/note` for `a/b/sub/note`)
-        const parts = relNoExt.split("/");
-        for (let s = 1; s < parts.length - 1; s++) {
-          registerIndexKey(linkIndex, parts.slice(s).join("/"), kind, item);
-        }
-      }
+    for (const key of linkKeysOf(item, normalizedRoot)) {
+      registerIndexKey(linkIndex, key, kind, item);
     }
   }
 
@@ -441,8 +497,9 @@ export const getVaultIndexes = (items, rootFolderPath = null) => {
       list.push(item);
     }
   }
+  const collator = new Intl.Collator();
   for (const [id, list] of backlinksById.entries()) {
-    list.sort((a, b) => a.name.localeCompare(b.name));
+    list.sort((a, b) => collator.compare(a.name, b.name));
     backlinkCountById.set(id, list.length);
   }
 
@@ -779,10 +836,16 @@ const buildItemsFromFolderData = async (
 
   const pathToId = new Map([[normalizedRoot, rootId]]);
 
-  const sortedEntries = [...files].sort((a, b) => {
-    if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
-    return a.path.toLowerCase().localeCompare(b.path.toLowerCase());
-  });
+  // One collator for the whole sort: `localeCompare` sets one up per call,
+  // which on a few thousand paths takes longer than the sort does.
+  const collator = new Intl.Collator();
+  const sortedEntries = files
+    .map((entry) => ({ entry, key: entry.path.toLowerCase() }))
+    .sort((a, b) => {
+      if (a.entry.is_dir !== b.entry.is_dir) return a.entry.is_dir ? -1 : 1;
+      return collator.compare(a.key, b.key);
+    })
+    .map(({ entry }) => entry);
 
   // Contents arrive with the walk, in the same payload. An entry whose
   // `content` is null was unchanged since we last read it, so the cached copy
@@ -792,7 +855,6 @@ const buildItemsFromFolderData = async (
   const noteContentMap = new Map();
   const noteEntries = sortedEntries.filter((entry) => !entry.is_dir);
   const total = noteEntries.length;
-  let loaded = 0;
 
   for (const entry of noteEntries) {
     if (entry.content != null) {
@@ -801,11 +863,10 @@ const buildItemsFromFolderData = async (
       const cached = reusable.get(normalizePath(entry.path));
       noteContentMap.set(entry.path, cached ? cached.content : "");
     }
-    loaded++;
-    if (onProgress && (loaded === total || loaded % 50 === 0)) {
-      onProgress({ current: loaded, total, phase: "Loading notes" });
-    }
   }
+  // Once, not per batch: nothing can paint while this runs, and every report
+  // is a store update that saves the vault's outline again.
+  if (total > 0) onProgress?.({ current: total, total, phase: "Loading notes" });
 
   sortedEntries.forEach((entry) => {
     const normalizedEntry = normalizePath(entry.path);
@@ -1467,7 +1528,9 @@ const useNotesStore = create(
                 }
               : item
           );
-          const nextNote = nextItems.find((item) => item.id === noteId && item.type === "note");
+          const at = current.items.findIndex((item) => item.id === noteId && item.type === "note");
+          const nextNote = nextItems[at];
+          carryVaultIndexes(current.items, nextItems, current.items[at], nextNote);
           if (nextNote?.filePath) {
             setDraftCacheEntry(nextNote.filePath, content, nextNote.updatedAt);
             // Queued from inside `set` so the scheduler always sees the content
@@ -1489,16 +1552,14 @@ const useNotesStore = create(
 
       updateNoteMetadata: (noteId, content) => {
         // This does the expensive regex operations, called after typing stops
-        set((current) => ({
-          items: current.items.map((item) =>
-            item.id === noteId && item.type === "note"
-              ? recalculateNoteMetadata({
-                  ...item,
-                  content,
-                })
-              : item
-          ),
-        }));
+        set((current) => {
+          const at = current.items.findIndex((item) => item.id === noteId && item.type === "note");
+          if (at === -1) return {};
+          const items = current.items.slice();
+          items[at] = recalculateNoteMetadata({ ...items[at], content });
+          carryVaultIndexes(current.items, items, current.items[at], items[at]);
+          return { items };
+        });
       },
 
       /**

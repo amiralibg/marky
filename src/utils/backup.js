@@ -1,3 +1,4 @@
+import { renderForExport } from "./exportHtml";
 import JSZip from "jszip";
 import {
   exists,
@@ -323,9 +324,9 @@ const escapeHtmlAttr = (value = "") =>
   );
 
 function buildNoteHTML(noteName, markdownContent, markedParser) {
-  const htmlContent = markedParser(markdownContent || "");
+  const { html: htmlContent, direction } = renderForExport(noteName, markdownContent, markedParser);
   return `<!DOCTYPE html>
-<html lang="en" dir="auto">
+<html lang="${direction === "rtl" ? "fa" : "en"}" dir="${direction}">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -355,7 +356,7 @@ function buildNoteHTML(noteName, markdownContent, markedParser) {
     input[type="checkbox"] { margin-inline-end: 0.5em; }
   </style>
 </head>
-<body dir="auto">
+<body dir="${direction}">
   ${htmlContent}
 </body>
 </html>`;

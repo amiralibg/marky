@@ -526,6 +526,10 @@ function App() {
         case "importObsidianVault":
           openObsidianImportModal(null);
           break;
+        case "flipDirection":
+        case "tidyPersian":
+          editorRef.current?.runTextCommand?.(action);
+          break;
         case "cycleTextDirection": {
           const settings = useSettingsStore.getState();
           const order = ["auto", "rtl", "ltr"];

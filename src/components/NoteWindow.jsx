@@ -3,6 +3,8 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import CodeMirrorEditor from "./editor/CodeMirrorEditor";
+import { isExternalUrl } from "../utils/sanitizeHtml";
+import { openExternalUrl } from "../utils/htmlDocuments";
 import EditorScrollFade from "./editor/EditorScrollFade";
 import HtmlDocumentView, { HtmlViewModeControl } from "./editor/HtmlDocumentView";
 import { isHtmlPath } from "../utils/documentKind";
@@ -449,6 +451,9 @@ const NoteWindow = ({ filePath }) => {
             editorSearchKeymap={keymaps?.editorSearch}
             saveImage={handleSaveImage}
             onImageError={handleImageError}
+            onOpenExternal={(href) => {
+              if (isExternalUrl(href)) openExternalUrl(href).catch(() => {});
+            }}
             ariaLabel={`Editor for ${fileNameOf(filePath)}`}
           />
         </EditorScrollFade>

@@ -89,6 +89,7 @@ const HARD_SEPARATOR = /[\u2190-\u21FF\u27F0-\u27FF\u2900-\u297F\u2B00-\u2B11\u2
  */
 const SOFT_SEPARATOR = /[/\\|>+]/;
 const SPACE = /\s/;
+const RTL_COMMA = /[،؛؟]/;
 
 function isSeparator(text, i) {
   const ch = text[i];
@@ -100,20 +101,188 @@ function isSeparator(text, i) {
   return (before === undefined || SPACE.test(before)) && (after === undefined || SPACE.test(after));
 }
 
+const LTR = -1;
+const RTL = 1;
+
+/**
+ * Strong direction of a UTF-16 code unit: `RTL`, `LTR`, or 0 for anything weak
+ * or neutral. The same ranges as `RTL_CHAR` / `LTR_CHAR`, as comparisons rather
+ * than a regex: this runs once per character of every visible line, on every
+ * keystroke.
+ */
+function strongDirection(code) {
+  if (code < 0x41) return 0;
+  if (code < 0x5b) return LTR;
+  if (code < 0x61) return 0;
+  if (code < 0x7b) return LTR;
+  if (code < 0xc0) return 0;
+  if (code <= 0x2af) return LTR;
+  if (code < 0x370) return 0;
+  if (code <= 0x4ff) return LTR;
+  if (code < 0x5d0) return 0;
+  if (code <= 0x8ff) return RTL_CHAR.test(String.fromCharCode(code)) ? RTL : 0;
+  if (code >= 0x1e00 && code <= 0x1eff) return LTR;
+  if (code >= 0xfb1d && code <= 0xfdff) return RTL;
+  if (code >= 0xfe70 && code <= 0xfefc) return RTL;
+  return 0;
+}
+
 function charDirection(ch) {
-  if (RTL_CHAR.test(ch)) return "rtl";
-  if (LTR_CHAR.test(ch)) return "ltr";
-  return null;
+  const dir = strongDirection(ch.charCodeAt(0));
+  return dir === RTL ? "rtl" : dir === LTR ? "ltr" : null;
+}
+
+// An invisible mark the author put at the head of a block to say which way it
+// runs (see `toggleBlockDirection`). It outranks any guess, here and in every
+// other app, because the first-strong rule reads the same character.
+const LEADING_MARK = /^[\s*_~"'«([{]*([\u200E\u200F\u061C\u2066\u2067])/;
+
+const markDirection = (text) => {
+  const mark = LEADING_MARK.exec(text)?.[1];
+  if (!mark) return null;
+  return mark === "\u200E" || mark === "\u2066" ? "ltr" : "rtl";
+};
+
+/**
+ * Drop what a reader does not read as prose: inline code, URLs, link targets,
+ * maths and HTML tags. A Persian sentence about `npm run build` is a Persian
+ * sentence, however many Latin letters the command has.
+ */
+export function stripNonProse(text) {
+  if (!text) return "";
+  // Nothing to strip in the common case, and this runs per line.
+  if (!/[`<$\]]|:\/\//.test(text)) return text;
+  return text
+    .replace(/(`+)[^`][\s\S]*?\1/g, " ")
+    .replace(/\]\([^)\s]*(?:\s+"[^"]*")?\)/g, "] ")
+    .replace(/\[\[[^\]|]*\|/g, "[[")
+    .replace(/<\/?[a-zA-Z][^>]*>/g, " ")
+    .replace(/\$\$?[^$\n]+\$\$?/g, " ")
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s)\]»]+/gi, " ");
 }
 
 /**
- * Explicit direction of a string, using the first-strong-character heuristic
- * (Unicode Bidi Algorithm rules P2/P3), falling back to weak Persian/Arabic
- * digits or punctuation only when no strong characters are present.
+ * Count the words of `text` by script. A word belongs to the script of its
+ * first strong letter; numbers and punctuation count for neither side.
+ */
+function countWordsByScript(text) {
+  let rtl = 0;
+  let ltr = 0;
+  let first = 0;
+  let inWord = false;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x20 || code === 0xa0) {
+      inWord = false;
+      continue;
+    }
+    if (inWord) continue;
+    const dir = strongDirection(code);
+    if (!dir) continue;
+    inWord = true;
+    if (!first) first = dir;
+    if (dir === RTL) rtl++;
+    else ltr++;
+  }
+  return { rtl, ltr, first };
+}
+
+// A line that closes the way a Persian sentence does.
+const RTL_ENDING = /[؟،؛][\s*_"»)\]]*$/;
+
+/**
+ * Which way a block of prose runs: "rtl", "ltr", or null when it has no
+ * letters to go by.
+ *
+ * The browser's own rule (`dir="auto"`) looks at the first strong letter and
+ * nothing else, so «React یک کتابخانه است» — a Persian sentence that happens to
+ * open with a product name, which is most technical Persian — is laid out left
+ * to right with its full stop on the wrong side. This weighs the whole block
+ * instead, by words, and lets the first letter settle only what is close.
+ *
+ * `context` is the direction of whatever the block sits in (the document, the
+ * list, the quote). It decides genuinely mixed blocks, such as «React و Vue».
+ */
+export function resolveTextDirection(text, context = null) {
+  if (!text) return null;
+  const marked = markDirection(text);
+  if (marked) return marked;
+
+  const { rtl, ltr, first } = countWordsByScript(stripNonProse(text));
+  const total = rtl + ltr;
+  if (!total) return null;
+  if (!ltr) return "rtl";
+  if (!rtl) return "ltr";
+
+  const share = rtl / total;
+  if (first === RTL) {
+    if (share >= 0.3) return "rtl";
+    if (share < 0.15) return "ltr";
+    return context ?? "rtl";
+  }
+  if (share >= 0.55) return "rtl";
+  if (share <= 0.3) return "ltr";
+  if (RTL_ENDING.test(text)) return "rtl";
+  return context ?? (share > 0.5 ? "rtl" : "ltr");
+}
+
+/**
+ * Direction of a block made of many short pieces — a list, a table. Latin
+ * names are normal in Persian lists and the reverse is rare, so a sizeable
+ * minority of Persian is enough to make the whole block Persian.
+ */
+export function resolveGroupDirection(text, context = null) {
+  if (!text) return null;
+  const marked = markDirection(text);
+  if (marked) return marked;
+  const { rtl, ltr } = countWordsByScript(stripNonProse(text));
+  const total = rtl + ltr;
+  if (!total) return null;
+  const share = rtl / total;
+  if (share >= 0.6) return "rtl";
+  if (share <= 0.15) return "ltr";
+  return context ?? (share >= 0.4 ? "rtl" : "ltr");
+}
+
+const SHORT_LABEL_WORDS = 4;
+
+/**
+ * Direction of a heading. «## React» over Persian paragraphs is a name used as
+ * a title, not an English paragraph, so a short Latin heading in a Persian note
+ * keeps to the note's side.
+ */
+export function resolveHeadingDirection(text, context = null) {
+  const own = resolveTextDirection(text, context);
+  if (own !== "ltr" || context !== "rtl" || markDirection(text)) return own;
+  return countWordsByScript(stripNonProse(text)).ltr <= SHORT_LABEL_WORDS ? "rtl" : own;
+}
+
+const DOCUMENT_SAMPLE = 12000;
+
+/** The direction a whole note mostly runs in, from its opening. */
+export function detectDocumentDirection(markdown) {
+  if (!markdown) return null;
+  let sample = markdown.slice(0, DOCUMENT_SAMPLE);
+  // Nothing to weigh in a note with no RTL letters, which is most notes.
+  if (!RTL_CHAR.test(sample)) return LTR_CHAR.test(sample) ? "ltr" : null;
+  sample = sample
+    .replace(/^---\r?\n[\s\S]*?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/, "")
+    .replace(/^ {0,3}(`{3,}|~{3,})[\s\S]*?(?:^ {0,3}\1[`~]*[ \t]*$|$(?![\s\S]))/gm, " ");
+  const { rtl, ltr } = countWordsByScript(stripNonProse(sample));
+  if (!rtl && !ltr) return null;
+  return rtl / (rtl + ltr) >= 0.4 ? "rtl" : "ltr";
+}
+
+/**
+ * Explicit direction of a string (see `resolveTextDirection`), falling back to
+ * weak Persian/Arabic digits or punctuation only when no letters are present.
  * Returns "rtl", "ltr", or `null` for purely neutral/empty strings.
  */
-export function detectExplicitDirection(text) {
+export function detectExplicitDirection(text, context = null) {
   if (!text) return null;
+  const resolved = resolveTextDirection(text, context);
+  if (resolved) return resolved;
+  // Only code, a URL or maths on the line: fall back to its own letters.
   for (let i = 0; i < text.length; i++) {
     const dir = charDirection(text[i]);
     if (dir) return dir;
@@ -122,12 +291,9 @@ export function detectExplicitDirection(text) {
   return null;
 }
 
-/**
- * Base direction of a string, using the first-strong-character heuristic from
- * the Unicode Bidi Algorithm (rules P2/P3) — the same rule `dir="auto"` uses.
- */
-export function detectBaseDirection(text) {
-  return detectExplicitDirection(text) ?? "ltr";
+/** Base direction of a string, "ltr" when it has nothing to say. */
+export function detectBaseDirection(text, context = null) {
+  return detectExplicitDirection(text, context) ?? context ?? "ltr";
 }
 
 /**
@@ -136,10 +302,10 @@ export function detectBaseDirection(text) {
  * Returns "rtl", "ltr", or `null` when the line has no directional content yet
  * (e.g. blank lines, bare `>`, `- `, `- [ ] `, `## `).
  */
-export function detectExplicitMarkdownLineDirection(text) {
+export function detectExplicitMarkdownLineDirection(text, context = null) {
   if (!text) return null;
   const stripped = stripMarkdownLinePrefix(text);
-  const explicit = detectExplicitDirection(stripped);
+  const explicit = detectExplicitDirection(stripped, context);
   if (explicit) return explicit;
   // A Persian numbered list prefix typed on its own (e.g. `۱. `) has no text
   // after stripping, yet is unmistakably RTL.
@@ -195,6 +361,8 @@ export function resolvePropertiesDirection(properties) {
 export function findIsolateRuns(text, baseDir = "ltr") {
   const target = baseDir === "rtl" ? "ltr" : "rtl";
   const splitOnSeparators = baseDir === "ltr";
+  // One-script text has nothing to isolate, and that is most lines.
+  if (!(target === "rtl" ? RTL_CHAR : LTR_CHAR).test(text)) return [];
   const runs = [];
 
   let start = -1; // index of the first strong char of the open run
@@ -321,7 +489,9 @@ export function findIsolateRuns(text, baseDir = "ltr") {
     } else if (start !== -1 && DIGIT.test(ch)) {
       // Digits after a strong char belong to the run ("قیمت 300").
       end = i + 1;
-    } else if (start !== -1 && splitOnSeparators && isSeparator(text, i)) {
+    } else if (start !== -1 && (splitOnSeparators ? isSeparator(text, i) : RTL_COMMA.test(ch))) {
+      // «React، Vue، Svelte» is a Persian list of three names, read from the
+      // right. As one Latin run it would come out in reverse.
       close();
     }
     // Other neutrals keep the run open; `end` trims them if nothing follows.
@@ -329,133 +499,4 @@ export function findIsolateRuns(text, baseDir = "ltr") {
   close();
 
   return runs;
-}
-
-// Elements whose text must keep its literal order, or whose contents are
-// generated by another renderer (KaTeX, Mermaid, highlight.js).
-const SKIP_TAGS = new Set([
-  "PRE",
-  "CODE",
-  "SCRIPT",
-  "STYLE",
-  "TEXTAREA",
-  "BDI",
-  "BDO",
-  "SVG",
-  "MATH",
-]);
-const SKIP_CLASSES = ["katex", "mermaid", "mermaid-wrapper", "code-block-wrapper"];
-
-function isSkipped(el) {
-  for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
-    if (SKIP_TAGS.has(node.tagName)) return true;
-    for (const cls of SKIP_CLASSES) {
-      if (node.classList?.contains(cls)) return true;
-    }
-  }
-  return false;
-}
-
-function resolvedDirection(el, cache) {
-  if (cache.has(el)) return cache.get(el);
-  // `dir="auto"` is resolved by the browser, so the computed style is the
-  // block's real base direction — no need to re-run the heuristic here.
-  let dir = "ltr";
-  try {
-    dir = window.getComputedStyle(el).direction === "rtl" ? "rtl" : "ltr";
-  } catch {
-    dir = "ltr";
-  }
-  cache.set(el, dir);
-  return dir;
-}
-
-const INLINE_WRAPPER_TAGS = new Set([
-  "STRONG",
-  "B",
-  "EM",
-  "I",
-  "A",
-  "MARK",
-  "DEL",
-  "S",
-  "SPAN",
-  "U",
-  "SMALL",
-  "SUB",
-  "SUP",
-  "ABBR",
-  "Q",
-]);
-
-/**
- * Wrap opposite-direction runs of every text node under `root` in `<bdi>`.
- * When an entire single-child inline element (like `<strong>سلام</strong>` or
- * `<a href="#">الف</a>`) is an opposite-direction run, isolate the inline
- * element directly (`dir` + `unicode-bidi: isolate`) so consecutive inline
- * runs separated by neutral punctuation (`→`, `/`) stay in logical order
- * without adding extra `<bdi>` nodes.
- */
-export function isolateBidiRuns(root) {
-  if (!root || typeof document === "undefined") return;
-  // Cheap bail-out for the common case: a note with no RTL characters at all.
-  if (!RTL_CHAR.test(root.textContent || "")) return;
-
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-  const dirCache = new Map();
-  const pending = [];
-  const isolateElements = [];
-
-  // Collect first, mutate after: inserting <bdi> or setting `dir` changes how
-  // `dir="auto"` resolves on ancestors, so all base directions must be read up front.
-  let node = walker.nextNode();
-  while (node) {
-    const text = node.nodeValue;
-    const parent = node.parentElement;
-    if (text && text.trim() && parent && !isSkipped(parent)) {
-      const baseDir = resolvedDirection(parent, dirCache);
-      const runs = findIsolateRuns(text, baseDir);
-      if (runs.length) {
-        const coversWholeNode =
-          runs.length === 1 && runs[0].start === 0 && runs[0].end === text.length;
-        if (coversWholeNode) {
-          if (
-            INLINE_WRAPPER_TAGS.has(parent.tagName) &&
-            parent.childNodes.length === 1 &&
-            !parent.hasAttribute("dir")
-          ) {
-            isolateElements.push({
-              el: parent,
-              dir: baseDir === "rtl" ? "ltr" : "rtl",
-            });
-          } else if (parent.childNodes.length > 1) {
-            pending.push({ node, runs });
-          }
-        } else {
-          pending.push({ node, runs });
-        }
-      }
-    }
-    node = walker.nextNode();
-  }
-
-  for (const { el, dir } of isolateElements) {
-    el.setAttribute("dir", dir);
-    el.style.unicodeBidi = "isolate";
-  }
-
-  for (const { node: textNode, runs } of pending) {
-    const text = textNode.nodeValue;
-    const frag = document.createDocumentFragment();
-    let pos = 0;
-    for (const { start, end } of runs) {
-      if (start > pos) frag.appendChild(document.createTextNode(text.slice(pos, start)));
-      const bdi = document.createElement("bdi");
-      bdi.textContent = text.slice(start, end);
-      frag.appendChild(bdi);
-      pos = end;
-    }
-    if (pos < text.length) frag.appendChild(document.createTextNode(text.slice(pos)));
-    textNode.parentNode?.replaceChild(frag, textNode);
-  }
 }

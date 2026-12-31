@@ -57,9 +57,11 @@ describe("CodeMirror Farsi BiDi plugin (Source & Live Preview)", () => {
       expect(line.classList.contains("cm-rtl-line")).toBe(true);
     }
 
-    // Bare bracket syntax like `array[0]`, `[!NOTE]`, and `[^fn1]` must not have their brackets stripped.
+    // Bare bracket syntax like `array[0]` and `[^fn1]` must not have its brackets stripped.
     expect(lines[2].textContent).toContain("array[0]");
-    expect(lines[7].textContent).toContain("[!NOTE]");
+    // The callout's tag is drawn as its icon.
+    expect(lines[7].querySelector(".cm-lp-callout-tag svg")).not.toBeNull();
+    expect(lines[7].textContent).toBe("نکته مهم فارسی");
     expect(lines[10].textContent).toContain("[^fn1]");
   });
 
@@ -131,5 +133,29 @@ describe("CodeMirror Farsi BiDi plugin (Source & Live Preview)", () => {
     expect(lines[6].getAttribute("dir")).toBe("ltr");
     expect(lines[7].getAttribute("dir")).toBe("ltr");
     expect(lines[8].getAttribute("dir")).toBe("ltr");
+  });
+
+  it("lays out a Persian paragraph that opens with a Latin word from the right", () => {
+    const view = createTestView(
+      ["React یک کتابخانه است.", "", "Next.js چیست؟", "", "## API", "", "متن فارسی"].join("\n")
+    );
+    const dirs = [...view.dom.querySelectorAll(".cm-line")].map((el) => el.getAttribute("dir"));
+    expect(dirs).toEqual(Array(7).fill("rtl"));
+  });
+
+  it("gives a mixed list one side and isolates items that run the other way", () => {
+    const view = createTestView("- React و Vue\n- It runs fast.\n- نسخه جدید را منتشر کن");
+    const lines = [...view.dom.querySelectorAll(".cm-line")];
+    expect(lines.map((el) => el.getAttribute("dir"))).toEqual(["rtl", "rtl", "rtl"]);
+    expect(lines[1].querySelector(".cm-bidi-isolate").textContent).toBe("It runs fast.");
+  });
+
+  it("isolates Persian words in code", () => {
+    const view = createTestView('```js\nconst سلام = "درود";\n```');
+    const line = view.dom.querySelectorAll(".cm-line")[1];
+    expect([...line.querySelectorAll(".cm-bidi-isolate")].map((el) => el.textContent)).toEqual([
+      "سلام",
+      "درود",
+    ]);
   });
 });

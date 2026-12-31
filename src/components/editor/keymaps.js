@@ -1,5 +1,6 @@
-import { indentLess, insertTab } from "@codemirror/commands";
+import { indentLess } from "@codemirror/commands";
 import { closeSearchPanel, openSearchPanel, searchPanelOpen } from "@codemirror/search";
+import { flipDirection, indentListOrTab, toggleFormat } from "./editorCommands";
 
 const FORMAT_ACTIONS = {
   bold: { before: "**", after: "**", placeholder: "bold text" },
@@ -25,26 +26,11 @@ const toCodeMirrorKey = (keymap) => {
 const toggleSearchPanel = (view) =>
   searchPanelOpen(view.state) ? closeSearchPanel(view) : openSearchPanel(view);
 
-const insertMarkdown = (view, before, after = "", placeholder = "") => {
-  const { from, to } = view.state.selection.main;
-  const selectedText = view.state.sliceDoc(from, to);
-  const insertedText = before + (selectedText || placeholder) + after;
-  const cursorPosition = from + before.length + (selectedText || placeholder).length;
-
-  view.dispatch({
-    changes: { from, to, insert: insertedText },
-    selection: { anchor: cursorPosition },
-    scrollIntoView: true,
-  });
-
-  return true;
-};
-
 export const buildMarkyKeymaps = (editorSearchKeymap, formattingKeymaps = {}) => {
   const keymaps = [
     {
       key: "Tab",
-      run: insertTab,
+      run: indentListOrTab,
     },
     {
       key: "Shift-Tab",
@@ -68,10 +54,15 @@ export const buildMarkyKeymaps = (editorSearchKeymap, formattingKeymaps = {}) =>
 
     keymaps.push({
       key,
-      run: (view) => insertMarkdown(view, format.before, format.after, format.placeholder),
+      run: (view) => toggleFormat(view, format),
       preventDefault: true,
     });
   });
+
+  const directionKey = toCodeMirrorKey(formattingKeymaps.flipDirection);
+  if (directionKey) {
+    keymaps.push({ key: directionKey, run: flipDirection, preventDefault: true });
+  }
 
   return keymaps;
 };

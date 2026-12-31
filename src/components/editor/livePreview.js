@@ -1,8 +1,10 @@
 import { EditorView, ViewPlugin, Decoration, WidgetType } from "@codemirror/view";
-import { StateField, StateEffect, EditorState, EditorSelection, Facet } from "@codemirror/state";
+import { StateField, StateEffect, EditorState, EditorSelection } from "@codemirror/state";
 import { syntaxTree } from "@codemirror/language";
-import { marked } from "marked";
-import { detectBaseDirection } from "../../utils/bidi";
+import { RTL_CHAR, resolveGroupDirection, resolveTextDirection } from "../../utils/bidi";
+import { parseFenceInfo } from "../../utils/codeFence";
+import { renderMath } from "../../utils/math";
+import { contextDirection, forcedDirection, noteNumerals } from "./documentDirection";
 import useNotesStore from "../../store/notesStore";
 import { widgetSelectionHighlight } from "./widgetSelectionHighlight";
 import {
@@ -16,21 +18,13 @@ import {
 } from "./tableEdit";
 import { parseFrontmatter, stringifyFrontmatter } from "../../utils/frontmatter";
 import { copyText } from "../../utils/clipboard";
-import { highlightCode, detectCodeLanguage } from "./markdownPreview";
-
-// Lazy-load KaTeX (~253KB) only when a document actually renders display math.
-let cachedKatex = null;
-let katexPromise = null;
-const loadKatex = () => {
-  if (cachedKatex) return Promise.resolve(cachedKatex);
-  if (!katexPromise) {
-    katexPromise = import("katex").then((m) => {
-      cachedKatex = m.default || m;
-      return cachedKatex;
-    });
-  }
-  return katexPromise;
-};
+import {
+  CALLOUT_ICONS,
+  CALLOUT_TYPE_ALIASES,
+  detectCodeLanguage,
+  highlightCode,
+  renderMarkdownPiece,
+} from "./markdownPreview";
 
 // Fast non-cryptographic hash so `codeWrapState` never pins multi-KB strings in memory.
 const hashCodeKey = (str) => {
@@ -53,15 +47,7 @@ const hashCodeKey = (str) => {
 //     revealed so you can edit it.
 //
 // This is a decoration layer only — no second render pane, no scroll sync.
-// Heavy blocks (fenced code, mermaid, KaTeX, tables) are intentionally left as
-// source here and handled by later phases / the read-only Read view.
 // ────────────────────────────────────────────────────────────────────────────
-
-// Text direction facet ("auto" | "rtl" | "ltr") so Live Preview blocks (tables,
-// blockquotes, callouts) honor global or per-note frontmatter direction overrides.
-const livePreviewDirectionFacet = Facet.define({
-  combine: (values) => values[values.length - 1] || "auto",
-});
 
 const HEADING_NAMES = {
   ATXHeading1: 1,
@@ -70,6 +56,8 @@ const HEADING_NAMES = {
   ATXHeading4: 4,
   ATXHeading5: 5,
   ATXHeading6: 6,
+  SetextHeading1: 1,
+  SetextHeading2: 2,
 };
 
 // A checkbox that reflects a `- [ ]` / `- [x]` task marker and toggles the
@@ -130,17 +118,6 @@ class HorizontalRuleWidget extends WidgetType {
     return true;
   }
 }
-
-// Render a markdown fragment through the app's shared `marked` singleton (the
-// same one MarkdownEditor configures — code highlighting via hljs, KaTeX,
-// wiki-links all apply), so a Live-mode block looks identical to Read mode.
-const renderFragment = (source, inline) => {
-  try {
-    return inline ? marked.parseInline(source) : marked.parse(source);
-  } catch {
-    return "";
-  }
-};
 
 /**
  * Keep CodeMirror's height map in step with a rendered widget.
@@ -279,7 +256,7 @@ const COMMON_LANGUAGES = [
  * change it (rewrites the fence's info string in the source), copy with one
  * click, toggle soft wrapping. Everything else about the block is untouched.
  */
-function attachCodeChrome(wrap, view, source, from) {
+function attachCodeChrome(wrap, view, { source, raw, indent, from }) {
   const cleanups = [];
   wrap._lpCleanups = cleanups;
   const getFrom = () => view.posAtDOM(wrap) ?? from;
@@ -367,19 +344,20 @@ function attachCodeChrome(wrap, view, source, from) {
           closeMenu();
 
           // Rewrite the opening fence's info string in place.
-          const fence = source.match(/^(`{3,})[^\n`]*/);
+          // Only the language: a title or marked lines after it stay put.
+          const fence = source.match(/^(`{3,})[^\n`\s{]*/);
           const liveFrom = getFrom();
           if (
             !fence ||
             liveFrom == null ||
-            view.state.doc.sliceString(liveFrom, liveFrom + source.length) !== source
+            view.state.doc.sliceString(liveFrom, liveFrom + raw.length) !== raw
           )
             return;
           const insert = lang === "text" ? "" : lang;
           view.dispatch({
             changes: {
-              from: liveFrom + fence[1].length,
-              to: liveFrom + fence[0].length,
+              from: liveFrom + indent.length + fence[1].length,
+              to: liveFrom + indent.length + fence[0].length,
               insert,
             },
           });
@@ -419,7 +397,7 @@ function attachCodeChrome(wrap, view, source, from) {
       return { opening: first, closing: ticks };
     };
     const fenceLang = () =>
-      (source.split("\n")[0] || "").match(/^`{3,}\s*([^\s`]+)/)?.[1]?.toLowerCase() ?? "";
+      parseFenceInfo((source.split("\n")[0] || "").replace(/^\s*`+/, "")).lang;
     // An unlabelled block is rendered with a detected language, so editing it
     // has to keep using that language rather than dropping to plain text. It is
     // detected once and then held: re-detecting per keystroke makes a block
@@ -531,10 +509,16 @@ function attachCodeChrome(wrap, view, source, from) {
         next !== source &&
         view &&
         liveFrom != null &&
-        view.state.doc.sliceString(liveFrom, liveFrom + source.length) === source
+        view.state.doc.sliceString(liveFrom, liveFrom + raw.length) === raw
       ) {
         // The dispatch rebuilds this widget; the fresh render re-highlights.
-        view.dispatch({ changes: { from: liveFrom, to: liveFrom + source.length, insert: next } });
+        const insert = indent
+          ? next
+              .split("\n")
+              .map((line) => (line ? indent + line : line))
+              .join("\n")
+          : next;
+        view.dispatch({ changes: { from: liveFrom, to: liveFrom + raw.length, insert } });
         return;
       }
 
@@ -829,9 +813,17 @@ function frontmatterRange(doc) {
 // A rendered block (fenced code, table) that replaces its source until the
 // cursor enters it. Wrapped in `.markdown-preview` so preview CSS styles it.
 class RenderedBlockWidget extends WidgetType {
-  constructor(source, from) {
+  constructor(raw, from, indent = "") {
     super();
-    this.source = source;
+    this.raw = raw;
+    this.indent = indent;
+    // The block as if it stood at the margin, which is how it is drawn.
+    this.source = indent
+      ? raw
+          .split("\n")
+          .map((line) => line.slice(indent.length))
+          .join("\n")
+      : raw;
     // Document offset of the block's first line, so a click can be mapped back
     // to a source position. Part of `eq` — an edit above the block moves it
     // without changing its text, and a stale offset would misplace the cursor.
@@ -839,7 +831,7 @@ class RenderedBlockWidget extends WidgetType {
   }
 
   eq(other) {
-    return other.source === this.source;
+    return other.raw === this.raw;
   }
 
   toDOM(view) {
@@ -847,8 +839,8 @@ class RenderedBlockWidget extends WidgetType {
     wrap.className = "markdown-preview cm-lp-render";
     // Code blocks stay strictly LTR even inside Persian/RTL notes.
     wrap.setAttribute("dir", "ltr");
-    wrap.innerHTML = renderFragment(this.source, false);
-    attachCodeChrome(wrap, view, this.source, this.from);
+    wrap.replaceChildren(renderMarkdownPiece(this.source));
+    attachCodeChrome(wrap, view, this);
 
     // Put the cursor where you actually clicked. Without this every click on a
     // rendered block dropped the cursor at the block's edge, so revealing a
@@ -870,7 +862,8 @@ class RenderedBlockWidget extends WidgetType {
 
       let pos = view.posAtDOM(wrap);
       if (pos == null) pos = this.from;
-      for (let i = 0; i < hit.line; i += 1) pos += lines[i].length + 1;
+      const rawLines = this.raw.split("\n");
+      for (let i = 0; i < hit.line; i += 1) pos += rawLines[i].length + 1;
       pos += Math.min(hit.column, lines[hit.line].length);
 
       event.preventDefault();
@@ -900,6 +893,41 @@ class RenderedBlockWidget extends WidgetType {
   ignoreEvent() {
     return true;
   }
+}
+
+// Anything in a cell that markdown would draw differently from how it reads.
+const CELL_MARKUP = /[*_`~[\]$#<\\]|==|:\/\//;
+
+/** How many characters of `el`'s text come before a point on the screen. */
+function textOffsetAt(el, x, y) {
+  const range = document.caretRangeFromPoint?.(x, y);
+  if (!range || !el.contains(range.startContainer)) return el.textContent.length;
+  const before = document.createRange();
+  before.selectNodeContents(el);
+  before.setEnd(range.startContainer, range.startOffset);
+  return before.toString().length;
+}
+
+/** Where in `source` the first `count` characters of its rendered text end. */
+export function sourceOffset(source, rendered, count) {
+  let at = 0;
+  for (let i = 0; i < Math.min(count, rendered.length); i++) {
+    const found = source.indexOf(rendered[i], at);
+    if (found === -1) break;
+    at = found + 1;
+  }
+  return at;
+}
+
+function setCaret(el, offset) {
+  const range = document.createRange();
+  const text = el.firstChild;
+  if (text?.nodeType === 3) range.setStart(text, Math.min(offset, text.length));
+  else range.selectNodeContents(el);
+  range.collapse(true);
+  const selection = window.getSelection();
+  selection?.removeAllRanges();
+  selection?.addRange(range);
 }
 
 // A structural table edit replaces the source, which destroys and rebuilds the
@@ -967,7 +995,7 @@ class InteractiveTableWidget extends WidgetType {
     const tableDir =
       this.textDirection === "rtl" || this.textDirection === "ltr"
         ? this.textDirection
-        : detectBaseDirection(this.source);
+        : (resolveGroupDirection(this.source, contextDirection(view.state)) ?? "ltr");
     wrap.className = "markdown-preview cm-lp-render cm-lp-tablewrap";
     wrap.setAttribute("dir", tableDir);
 
@@ -1198,6 +1226,17 @@ class InteractiveTableWidget extends WidgetType {
       }
     };
 
+    // A cell shows its formatting until you are in it, and its source while you
+    // are, the same bargain every other element of Live mode makes.
+    const paintCell = (cell, value) => {
+      if (!CELL_MARKUP.test(value)) {
+        if (cell.textContent !== value) cell.textContent = value;
+        return;
+      }
+      cell.replaceChildren(renderMarkdownPiece(value, { inline: true, context: tableDir }));
+      cell.dataset.painted = "true";
+    };
+
     const renderTable = () => {
       table.textContent = "";
       const head = document.createElement("thead");
@@ -1208,7 +1247,9 @@ class InteractiveTableWidget extends WidgetType {
           const cell = document.createElement(rowIndex === 0 ? "th" : "td");
           cell.setAttribute("dir", "auto");
           const align = grid.aligns[colIndex];
-          if (align) cell.style.textAlign = align;
+          // An unaligned cell keeps to its column's side even when its own text
+          // runs the other way, or a column has two ragged edges.
+          cell.style.textAlign = align || (tableDir === "rtl" ? "right" : "left");
           // `plaintext-only` keeps paste from smuggling formatting in; Firefox
           // does not support it (and throws on assignment), so fall back.
           try {
@@ -1216,13 +1257,28 @@ class InteractiveTableWidget extends WidgetType {
           } catch {
             cell.contentEditable = "true";
           }
-          cell.textContent = value;
+          paintCell(cell, value);
           cell.dataset.row = String(rowIndex);
           cell.dataset.col = String(colIndex);
+          cell.addEventListener("mousedown", (event) => {
+            if (event.button !== 0 || !cell.dataset.painted) return;
+            // The words under the pointer are about to be replaced by their
+            // source, so the caret is placed by hand on the same letter.
+            event.preventDefault();
+            const at = textOffsetAt(cell, event.clientX, event.clientY);
+            const offset = sourceOffset(grid.rows[rowIndex][colIndex], cell.textContent, at);
+            cell.focus();
+            setCaret(cell, offset);
+          });
           cell.addEventListener("focusin", () => {
             active = { row: rowIndex, col: colIndex };
+            if (cell.dataset.painted) {
+              delete cell.dataset.painted;
+              cell.textContent = grid.rows[rowIndex][colIndex];
+            }
             syncToolbar();
           });
+          cell.addEventListener("focusout", () => paintCell(cell, grid.rows[rowIndex][colIndex]));
           cell.addEventListener("input", () => {
             grid.rows[rowIndex][colIndex] = cell.textContent;
           });
@@ -1292,7 +1348,7 @@ class RenderedInlineWidget extends WidgetType {
     const wrap = document.createElement("span");
     wrap.className = "markdown-preview cm-lp-inline-render";
     wrap.setAttribute("dir", "auto");
-    wrap.innerHTML = renderFragment(this.source, true);
+    wrap.replaceChildren(renderMarkdownPiece(this.source, { inline: true }));
     remeasureOnImageLoad(wrap, view);
     return wrap;
   }
@@ -1373,54 +1429,62 @@ class MermaidWidget extends WidgetType {
   }
 }
 
-// A KaTeX-rendered math block (`$$ … $$`). Lazy-loads KaTeX on first use.
+// A formula, `$$ … $$` as a block or `$…$` in the line.
 class MathWidget extends WidgetType {
-  constructor(tex, from) {
+  constructor(tex, block) {
     super();
     this.tex = tex;
-    this.from = from;
+    this.block = block;
   }
 
   eq(other) {
-    return other.tex === this.tex;
+    return other.tex === this.tex && other.block === this.block;
   }
 
   toDOM(view) {
-    const wrap = document.createElement("div");
-    wrap.className = "cm-lp-math markdown-preview";
+    const wrap = document.createElement(this.block ? "div" : "span");
+    wrap.className = this.block ? "cm-lp-math markdown-preview" : "cm-lp-math-inline";
     wrap.setAttribute("dir", "ltr");
-    wrap._lpDestroyed = false;
-    revealOnClick(wrap, view, () => view.posAtDOM(wrap) ?? this.from);
-
-    const renderWith = (katexLib) => {
-      if (wrap._lpDestroyed) return;
-      try {
-        wrap.innerHTML = katexLib.renderToString(this.tex, {
-          throwOnError: false,
-          displayMode: true,
-        });
-      } catch (err) {
-        wrap.classList.add("cm-lp-math-error");
-        wrap.textContent = `Math error: ${err?.message || err}`;
-      }
-    };
-
-    if (cachedKatex) {
-      renderWith(cachedKatex);
-    } else {
-      wrap.textContent = this.tex;
-      loadKatex()
-        .then((katexLib) => {
-          renderWith(katexLib);
-          if (!wrap._lpDestroyed) view.requestMeasure?.();
-        })
-        .catch(() => {});
+    try {
+      wrap.innerHTML = renderMath(this.tex, this.block);
+    } catch (err) {
+      wrap.classList.add("cm-lp-math-error");
+      wrap.textContent = `Math error: ${err?.message || err}`;
     }
+    revealOnClick(wrap, view, () => view.posAtDOM(wrap) + (this.block ? 0 : 1));
     return wrap;
   }
 
-  destroy(dom) {
-    if (dom) dom._lpDestroyed = true;
+  ignoreEvent() {
+    return false;
+  }
+}
+
+// The icon (and, for a callout with no title of its own, the name) that stands
+// in for `[!tip]`.
+class CalloutTagWidget extends WidgetType {
+  constructor(type, label) {
+    super();
+    this.type = type;
+    this.label = label;
+  }
+
+  eq(other) {
+    return other.type === this.type && other.label === this.label;
+  }
+
+  toDOM() {
+    const wrap = document.createElement("span");
+    wrap.className = "cm-lp-callout-tag";
+    wrap.innerHTML =
+      '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      `${CALLOUT_ICONS[this.type] || CALLOUT_ICONS.note}</svg>`;
+    if (this.label) {
+      const label = document.createElement("span");
+      label.textContent = this.label;
+      wrap.appendChild(label);
+    }
+    return wrap;
   }
 
   ignoreEvent() {
@@ -1430,87 +1494,106 @@ class MathWidget extends WidgetType {
 
 const hiddenDeco = Decoration.replace({});
 
-function docContainsDoubleDollar(doc) {
-  const iter = doc.iter();
-  let prevEndedWithDollar = false;
-  while (!iter.next().done) {
-    const chunk = iter.value;
-    if (prevEndedWithDollar && chunk.startsWith("$")) return true;
-    if (chunk.includes("$$")) return true;
-    prevEndedWithDollar = chunk.endsWith("$");
-  }
-  return false;
-}
+// ────────────────────────────────────────────────────────────────────────────
+// Building decorations, one block at a time
+//
+// The document is a sequence of top-level blocks: a paragraph, a list, a table.
+// What a block looks like depends on its own text and on whether the selection
+// is in it, and on nothing else. So an edit rebuilds the blocks it touched and
+// carries every other decoration along, and moving the cursor rebuilds the
+// block it left and the block it entered. Rebuilding everything on each key
+// press, which is what this used to do, cost 30 ms a letter in a long note.
+// ────────────────────────────────────────────────────────────────────────────
 
-function computeTouchSignature(selection, revealSpans) {
+const touchesSelection = (selection, from, to) => {
+  for (const r of selection.ranges) if (r.from <= to && r.to >= from) return true;
+  return false;
+};
+
+/** Which of `spans` the selection reaches, as a comparable string. */
+function touchSignature(selection, spans) {
   let sig = "";
-  const ranges = selection.ranges;
-  for (let i = 0; i < revealSpans.length; i++) {
-    const span = revealSpans[i];
-    for (let j = 0; j < ranges.length; j++) {
-      const r = ranges[j];
-      if (r.from <= span.to && r.to >= span.from) {
-        sig += `${i},`;
-        break;
-      }
-    }
+  for (let i = 0; i < spans.length; i++) {
+    if (touchesSelection(selection, spans[i].from, spans[i].to)) sig += `${i},`;
   }
   return sig;
 }
 
-function buildDecorations(state) {
-  const doc = state.doc;
-  const textDirection = state.facet(livePreviewDirectionFacet);
+/** Top-level blocks of the note in order; the frontmatter counts as one. */
+function topLevelBlocks(state) {
+  const blocks = [];
+  const fm = frontmatterRange(state.doc);
+  if (fm) blocks.push({ from: fm.from, to: fm.to, name: "Frontmatter" });
+  const cursor = syntaxTree(state).cursor();
+  if (!cursor.firstChild()) return blocks;
+  do {
+    // The grammar reads frontmatter as rules and headings. It is spoken for.
+    if (fm && cursor.from < fm.to) continue;
+    blocks.push({ from: cursor.from, to: cursor.to, name: cursor.name });
+  } while (cursor.nextSibling());
+  return blocks;
+}
+
+const INLINE_HTML = /^<(kbd|mark|sub|sup|u|small|del|ins)>$/i;
+const DIGITS = { persian: "۰۱۲۳۴۵۶۷۸۹", arabic: "٠١٢٣٤٥٦٧٨٩" };
+
+const calloutOf = (text) => /^\s*(?:>\s*)+\[!([a-zA-Z0-9_-]+)\]([+-])?[ \t]*/.exec(text);
+
+/**
+ * Decorations for the top-level `blocks`, which are consecutive.
+ *
+ * @returns {{ ranges: Range[], atomics: Range[], widgets: {from,to}[], spans: {from,to}[] }}
+ *   `spans` are the stretches whose look depends on the selection touching them.
+ */
+function decorateBlocks(state, blocks) {
+  const { doc, selection } = state;
   const ranges = [];
   // Only hidden markers and replace-widgets are atomic (cursor skips over them);
   // styled content (code, links) stays freely navigable/selectable.
-  const atomic = [];
+  const atomics = [];
   // Source ranges currently standing in for a rendered *block* widget. Their
   // lines are collapsed into a single un-navigable block, which vertical motion
   // has to be taught to step into — see `blockStepTarget`.
-  const blocks = [];
-  // Line ranges the post-pass math scan must not touch (code blocks, quotes).
-  const protectedRanges = [];
-  // Track every span whose reveal state depends on cursor overlap so selection
-  // moves that don't cross any span boundary can skip rebuilding completely.
-  const revealSpans = [];
+  const widgets = [];
+  const spans = [];
+  const out = { ranges, atomics, widgets, spans };
+  if (!blocks.length) return out;
+
+  const windowFrom = blocks[0].from;
+  const windowTo = blocks[blocks.length - 1].to;
+  const textDirection = forcedDirection(state) ?? "auto";
+  const context = contextDirection(state);
+  const digits = context === "rtl" ? DIGITS[noteNumerals(state)] : null;
+  const localNumber = (text) => (digits ? text.replace(/[0-9]/g, (digit) => digits[digit]) : null);
 
   // Any selection range touching a span reveals its raw markdown.
-  const sel = state.selection;
   const touches = (from, to) => {
-    revealSpans.push({ from, to });
-    for (const r of sel.ranges) {
-      if (r.from <= to && r.to >= from) return true;
-    }
-    return false;
+    spans.push({ from, to });
+    return touchesSelection(selection, from, to);
   };
   // Line-level reveal: cursor anywhere on the element's line(s) reveals it.
-  const touchesLine = (from, to) => {
-    const l1 = doc.lineAt(from);
-    const l2 = doc.lineAt(to);
-    return touches(l1.from, l2.to);
-  };
+  const touchesLine = (from, to) => touches(doc.lineAt(from).from, doc.lineAt(to).to);
 
   const hide = (from, to) => {
-    if (to > from) {
-      ranges.push(hiddenDeco.range(from, to));
-      atomic.push(hiddenDeco.range(from, to));
-    }
-  };
-  const replaceWidget = (from, to, deco) => {
-    ranges.push(deco.range(from, to));
-    atomic.push(deco.range(from, to));
-    if (deco.spec.block) blocks.push({ from, to });
+    if (to <= from) return;
+    const range = hiddenDeco.range(from, to);
+    ranges.push(range);
+    atomics.push(range);
   };
   const mark = (from, to, spec) => {
     if (to > from) ranges.push(Decoration.mark(spec).range(from, to));
   };
+  const lineClass = (from, className, attributes) => {
+    ranges.push(Decoration.line({ class: className, attributes }).range(from));
+  };
   // Rendered widgets (code/table/image) are NOT atomic: a click lands at the
   // block edge, which counts as "touching" and reveals the source to edit.
-  const render = (from, to, deco) => {
+  const render = (from, to, widget, { block = false, atomic = false } = {}) => {
     if (to < from) return;
-    ranges.push(deco.range(from, to));
-    if (deco.spec.block) blocks.push({ from, to });
+    const range = Decoration.replace({ widget, block }).range(from, to);
+    ranges.push(range);
+    if (atomic) atomics.push(range);
+    if (block) widgets.push({ from, to });
   };
   // A block that has dropped back to its markdown source keeps the frame the
   // rendered version had, so you can still see where it starts and ends while
@@ -1518,351 +1601,381 @@ function buildDecorations(state) {
   // line up and the source is miserable to edit.
   const revealSource = (fromLine, toLine) => {
     for (let n = fromLine.number; n <= toLine.number; n += 1) {
-      const line = doc.line(n);
       const edges =
         (n === fromLine.number ? " cm-lp-src-first" : "") +
         (n === toLine.number ? " cm-lp-src-last" : "");
-      ranges.push(Decoration.line({ class: `cm-lp-line cm-lp-src${edges}` }).range(line.from));
+      lineClass(doc.line(n).from, `cm-lp-line cm-lp-src${edges}`);
     }
   };
 
-  // The frontmatter card replaces the whole `--- … ---` region when the
-  // cursor is elsewhere in the document; entering the region reveals YAML.
-  const fm = frontmatterRange(doc);
-  if (fm) {
-    if (touches(fm.from, fm.to)) {
-      revealSource(doc.lineAt(fm.from), doc.lineAt(fm.to));
-    } else {
-      render(
-        fm.from,
-        fm.to,
-        Decoration.replace({
-          widget: new FrontMatterWidget(doc.sliceString(fm.from, fm.to), fm.from, fm.to),
-          block: true,
-        })
-      );
+  /**
+   * The lines of a list item: indented by depth, with the marker hung in the
+   * margin so a long item wraps under its own text, as it does in Read mode.
+   */
+  const decorateItem = (item) => {
+    const markNode = item.getChild("ListMark");
+    if (!markNode) return;
+    let depth = 1;
+    let bullets = 0;
+    let quoted = false;
+    for (let up = item.parent; up; up = up.parent) {
+      if (up.name === "ListItem") depth += 1;
+      if (up.name === "BulletList") bullets += 1;
+      if (up.name === "Blockquote") quoted = true;
     }
+    const line = doc.lineAt(markNode.from);
+    const attributes = { style: `--lp-depth:${depth}` };
+    lineClass(line.from, "cm-lp-line cm-lp-li", attributes);
+
+    // The indentation, now drawn as padding.
+    const lead = /[ \t]*$/.exec(doc.sliceString(line.from, markNode.from))[0].length;
+    hide(markNode.from - lead, markNode.from);
+
+    let end = markNode.to;
+    while (end < line.to && /[ \t]/.test(doc.sliceString(end, end + 1))) end += 1;
+    const task = item.getChild("Task")?.getChild("TaskMarker");
+    const bullet = item.parent.name === "BulletList";
+
+    if (task) {
+      const text = doc.sliceString(task.from, task.to);
+      if (!touches(line.from, task.to)) {
+        let boxEnd = task.to;
+        if (doc.sliceString(boxEnd, boxEnd + 1) === " ") boxEnd += 1;
+        hide(markNode.from, task.from);
+        render(task.from, task.to, new TaskCheckboxWidget(/x/i.test(text), task.from, task.to), {
+          atomic: true,
+        });
+        hide(task.to, boxEnd);
+      } else {
+        mark(markNode.from, end, { class: "cm-lp-marker cm-lp-marker-raw" });
+      }
+      if (/x/i.test(text)) lineClass(line.from, "cm-lp-done");
+    } else if (end > markNode.from) {
+      const raw = touches(line.from, markNode.to);
+      const number =
+        bullet || raw ? null : localNumber(doc.sliceString(markNode.from, markNode.to));
+      mark(markNode.from, end, {
+        class: `cm-lp-marker${raw ? " cm-lp-marker-raw" : bullet ? " cm-lp-bullet" : number ? " cm-lp-number" : ""}`,
+        attributes:
+          bullet && !raw
+            ? { "data-depth": String(bullets % 3) }
+            : number
+              ? { "data-number": number }
+              : undefined,
+      });
+    }
+
+    // Lines after the first that still belong to this item.
+    if (quoted) return;
+    const own = new Set();
+    for (let child = item.firstChild; child; child = child.nextSibling) {
+      if (child.name !== "Paragraph" && child.name !== "Task") continue;
+      const first = doc.lineAt(child.from).number;
+      const last = doc.lineAt(child.to).number;
+      for (let n = first; n <= last; n += 1) if (n !== line.number) own.add(n);
+    }
+    for (const n of own) {
+      const rest = doc.line(n);
+      lineClass(rest.from, "cm-lp-line cm-lp-li", attributes);
+      hide(rest.from, rest.from + /^[ \t]*/.exec(rest.text)[0].length);
+    }
+  };
+
+  if (blocks[0].name === "Frontmatter") {
+    const { from, to } = blocks[0];
+    if (touches(from, to)) revealSource(doc.lineAt(from), doc.lineAt(to));
+    else
+      render(from, to, new FrontMatterWidget(doc.sliceString(from, to), from, to), { block: true });
   }
+  const start = blocks[0].name === "Frontmatter" ? blocks[0].to + 1 : windowFrom;
 
   syntaxTree(state).iterate({
-    from: 0,
-    to: doc.length,
+    from: start,
+    to: Math.max(start, windowTo),
     enter: (node) => {
-      // The frontmatter region is spoken for; anything the grammar thinks is
-      // in there (a `---` reads as a rule) must not get decorated too.
-      if (fm && node.from < fm.to && node.to <= fm.to) return false;
-      const name = node.name;
+      const { name, from, to } = node;
+      if (name === "Document") return undefined;
+      if (from < start || to > windowTo) return false;
 
       // ── Headings ───────────────────────────────────────────────
       const headingLevel = HEADING_NAMES[name];
       if (headingLevel) {
-        const line = doc.lineAt(node.from);
-        const open = touchesLine(node.from, node.to);
-        ranges.push(
-          Decoration.line({
-            class: `cm-lp-line cm-lp-h${headingLevel}${open ? " cm-lp-h-open" : ""}`,
-          }).range(line.from)
-        );
+        const line = doc.lineAt(from);
+        const open = touchesLine(from, to);
+        lineClass(line.from, `cm-lp-line cm-lp-h${headingLevel}${open ? " cm-lp-h-open" : ""}`);
         const marker = node.node.getChild("HeaderMark");
-        if (marker) {
-          // Also swallow the single space after the `#`s.
-          let end = marker.to;
-          if (doc.sliceString(end, end + 1) === " ") end += 1;
-          // The marker is never removed from the flow — it is pulled into the
-          // left gutter by `.cm-lp-hash` and faded with `opacity` (see the
-          // theme below). Replacing it, which is what this used to do, meant
-          // the `#`s reappeared *inline* the moment the caret landed on the
-          // line and shoved the heading text sideways on every click.
-          mark(marker.from, end, { class: "cm-lp-hash" });
-          // Caret-off still skips the invisible marker, exactly as the old
-          // replace decoration did. Atomic ranges work on any decoration, so
-          // this keeps Home/arrow behaviour while the text stays in the DOM.
-          if (!open && end > marker.from) {
-            atomic.push(hiddenDeco.range(marker.from, end));
-          }
+        if (!marker) return undefined;
+        if (name.startsWith("Setext")) {
+          // The `===` under the title. Kept in place, so nothing jumps.
+          lineClass(doc.lineAt(marker.from).from, "cm-lp-line cm-lp-underline");
+          return undefined;
         }
-        return;
+        // Also swallow the single space after the `#`s.
+        let end = marker.to;
+        if (doc.sliceString(end, end + 1) === " ") end += 1;
+        // The marker is never removed from the flow — it is pulled into the
+        // left gutter by `.cm-lp-hash` and faded with `opacity` (see the
+        // theme below). Replacing it, which is what this used to do, meant
+        // the `#`s reappeared *inline* the moment the caret landed on the
+        // line and shoved the heading text sideways on every click.
+        mark(marker.from, end, { class: "cm-lp-hash" });
+        // Caret-off still skips the invisible marker, exactly as the old
+        // replace decoration did. Atomic ranges work on any decoration, so
+        // this keeps Home/arrow behaviour while the text stays in the DOM.
+        if (!open && end > marker.from) atomics.push(hiddenDeco.range(marker.from, end));
+        return undefined;
       }
 
-      // ── Fenced code blocks → rendered card (hljs) or mermaid ───
-      if (name === "FencedCode") {
-        const fromLine = doc.lineAt(node.from);
-        const toLine = doc.lineAt(node.to);
-        protectedRanges.push({ from: fromLine.from, to: toLine.to });
-        const info = node.node.getChild("CodeInfo");
-        const lang = info ? doc.sliceString(info.from, info.to).trim() : "";
-        if (touches(fromLine.from, toLine.to)) {
-          revealSource(fromLine, toLine);
-        } else {
-          if (lang === "mermaid") {
-            const codeText = node.node.getChild("CodeText");
-            const diagram = codeText ? doc.sliceString(codeText.from, codeText.to) : "";
-            if (diagram.trim()) {
-              render(
-                fromLine.from,
-                toLine.to,
-                Decoration.replace({
-                  widget: new MermaidWidget(diagram.trim(), codeText.from),
-                  block: true,
-                })
-              );
+      switch (name) {
+        // ── Fenced code blocks → rendered card (hljs) or mermaid ───
+        case "FencedCode": {
+          const fromLine = doc.lineAt(from);
+          const toLine = doc.lineAt(to);
+          const info = node.node.getChild("CodeInfo");
+          const { lang } = parseFenceInfo(info ? doc.sliceString(info.from, info.to) : "");
+          if (touches(fromLine.from, toLine.to)) {
+            revealSource(fromLine, toLine);
+          } else if (lang === "mermaid") {
+            const code = node.node.getChild("CodeText");
+            const diagram = code ? doc.sliceString(code.from, code.to).trim() : "";
+            if (diagram) {
+              render(fromLine.from, toLine.to, new MermaidWidget(diagram, code.from), {
+                block: true,
+              });
             }
+          } else {
+            const raw = doc.sliceString(fromLine.from, toLine.to);
+            const indent = fenceIndent(raw);
+            // A fence inside a quote carries a `>` on every line, which the card
+            // can neither show nor rewrite, so it stays source.
+            if (indent !== null) {
+              const widget = new RenderedBlockWidget(raw, fromLine.from, indent);
+              render(fromLine.from, toLine.to, widget, { block: true });
+            } else {
+              revealSource(fromLine, toLine);
+            }
+          }
+          return false; // don't decorate inside the code block
+        }
+
+        // ── Tables → live editable table ───────────────────────────
+        case "Table": {
+          const fromLine = doc.lineAt(from);
+          const toLine = doc.lineAt(to);
+          if (touches(fromLine.from, toLine.to)) {
+            revealSource(fromLine, toLine);
           } else {
             render(
               fromLine.from,
               toLine.to,
-              Decoration.replace({
-                widget: new RenderedBlockWidget(
-                  doc.sliceString(fromLine.from, toLine.to),
-                  fromLine.from
-                ),
-                block: true,
-              })
-            );
-          }
-        }
-        return false; // don't decorate inside the code block
-      }
-
-      // ── Tables → live editable table ───────────────────────────
-      if (name === "Table") {
-        const fromLine = doc.lineAt(node.from);
-        const toLine = doc.lineAt(node.to);
-        if (touches(fromLine.from, toLine.to)) {
-          revealSource(fromLine, toLine);
-        } else {
-          render(
-            fromLine.from,
-            toLine.to,
-            Decoration.replace({
-              widget: new InteractiveTableWidget(
+              new InteractiveTableWidget(
                 doc.sliceString(fromLine.from, toLine.to),
                 fromLine.from,
                 toLine.to,
                 textDirection
               ),
-              block: true,
-            })
-          );
-        }
-        return false;
-      }
-
-      // ── Images → rendered inline image ─────────────────────────
-      // `WikiEmbed` is the `![[…]]` form (see wikiEmbedSyntax.js); both render
-      // through the same `marked` pipeline Read mode uses.
-      if (name === "Image" || name === "WikiEmbed") {
-        if (!touches(node.from, node.to)) {
-          render(
-            node.from,
-            node.to,
-            Decoration.replace({
-              widget: new RenderedInlineWidget(doc.sliceString(node.from, node.to)),
-            })
-          );
-        }
-        return false;
-      }
-
-      // ── Emphasis / strong / strikethrough markers ──────────────
-      if (name === "EmphasisMark" || name === "StrikethroughMark") {
-        const parent = node.node.parent;
-        if (parent && !touches(parent.from, parent.to)) {
-          hide(node.from, node.to);
-        }
-        return;
-      }
-
-      // ── Inline code ────────────────────────────────────────────
-      if (name === "InlineCode") {
-        const active = touches(node.from, node.to);
-        const marks = node.node.getChildren("CodeMark");
-        if (marks.length >= 2) {
-          const innerFrom = marks[0].to;
-          const innerTo = marks[marks.length - 1].from;
-          mark(innerFrom, innerTo, { class: "cm-lp-code" });
-          if (!active) {
-            hide(marks[0].from, marks[0].to);
-            hide(marks[marks.length - 1].from, marks[marks.length - 1].to);
+              { block: true }
+            );
           }
+          return false;
         }
-        return;
-      }
 
-      // ── Blockquotes & Obsidian Callouts ────────────────────────
-      if (name === "Blockquote") {
-        const startLine = doc.lineAt(node.from).number;
-        const endLine = doc.lineAt(node.to).number;
-        const rawBlock = doc.sliceString(node.from, node.to);
-        const firstLineText = doc.line(startLine).text;
-        const calloutMatch = /^\s*>\s*\[!([a-zA-Z0-9_-]+)\]([+-])?/.exec(firstLineText);
-        const calloutType = calloutMatch ? calloutMatch[1].toLowerCase() : null;
-        // Strip `[!type]` marker before detecting direction so Persian callouts
-        // (`> [!tip] نکته مهم`) align RTL with border on the right.
-        const dirSample = calloutMatch
-          ? rawBlock.replace(/^\s*>\s*\[![^\]]+\][+-]?/, "")
-          : rawBlock;
-        const quoteDir =
-          textDirection === "rtl" || textDirection === "ltr"
-            ? textDirection
-            : detectBaseDirection(dirSample);
-        protectedRanges.push({
-          from: doc.line(startLine).from,
-          to: doc.line(endLine).to,
-        });
-        for (let n = startLine; n <= endLine; n += 1) {
-          const line = doc.line(n);
-          const extra = calloutType
-            ? ` cm-lp-callout cm-lp-callout-${calloutType}${n === startLine ? " cm-lp-callout-head" : ""}`
-            : "";
-          ranges.push(
-            Decoration.line({
-              class: `cm-lp-line cm-lp-quote cm-lp-quote-${quoteDir}${extra}`,
-            }).range(line.from)
-          );
+        // ── Maths ──────────────────────────────────────────────────
+        case "BlockMath": {
+          const fromLine = doc.lineAt(from);
+          const toLine = doc.lineAt(to);
+          const tex = doc
+            .sliceString(from, to)
+            .replace(/^\$\$|\$\$$/g, "")
+            .trim();
+          if (touches(fromLine.from, toLine.to)) revealSource(fromLine, toLine);
+          else if (doc.sliceString(fromLine.from, from).trim() === "") {
+            render(fromLine.from, toLine.to, new MathWidget(tex, true), { block: true });
+          }
+          return false;
         }
-        return;
-      }
-      if (name === "QuoteMark") {
-        if (!touchesLine(node.from, node.to)) {
-          // Hide the `>` and a trailing space.
-          let end = node.to;
-          if (doc.sliceString(end, end + 1) === " ") end += 1;
-          hide(node.from, end);
+        case "InlineMath": {
+          if (!touches(from, to)) {
+            const tex = doc.sliceString(from, to).replace(/^\$+|\$+$/g, "");
+            render(from, to, new MathWidget(tex.trim(), false));
+          } else {
+            mark(from, to, { class: "cm-lp-mathsrc" });
+          }
+          return false;
         }
-        return;
-      }
 
-      // ── Task checkboxes ────────────────────────────────────────
-      if (name === "TaskMarker") {
-        if (!touchesLine(node.from, node.to)) {
-          const text = doc.sliceString(node.from, node.to);
-          const checked = /x/i.test(text);
-          replaceWidget(
-            node.from,
-            node.to,
-            Decoration.replace({
-              widget: new TaskCheckboxWidget(checked, node.from, node.to),
-            })
-          );
-        }
-        return;
-      }
+        // ── Images → rendered inline image ─────────────────────────
+        // `WikiEmbed` is the `![[…]]` form (see wikiEmbedSyntax.js); both render
+        // through the same `marked` pipeline Read mode uses.
+        case "Image":
+        case "WikiEmbed":
+          if (!touches(from, to)) {
+            render(from, to, new RenderedInlineWidget(doc.sliceString(from, to)));
+          }
+          return false;
 
-      // ── Horizontal rule ────────────────────────────────────────
-      if (name === "HorizontalRule") {
-        const line = doc.lineAt(node.from);
-        if (!touches(line.from, line.to) && line.to > line.from) {
-          replaceWidget(
-            line.from,
-            line.to,
-            Decoration.replace({
-              widget: new HorizontalRuleWidget(),
-              block: true,
-            })
-          );
+        // ── Emphasis / strong / strikethrough markers ──────────────
+        case "Emphasis":
+          // Persian has no italic: a slanted Arabic-script font is the Latin
+          // idea applied by force. Marked by weight instead, as Read does.
+          if (RTL_CHAR.test(doc.sliceString(from, to))) mark(from, to, { class: "cm-lp-em-rtl" });
+          return undefined;
+        case "EmphasisMark":
+        case "StrikethroughMark": {
+          const { parent } = node.node;
+          if (parent && !touches(parent.from, parent.to)) hide(from, to);
+          return undefined;
         }
-        return;
-      }
+        case "Escape":
+          if (!touches(from, to)) hide(from, from + 1);
+          return undefined;
 
-      // ── Links: show only the text, hide `[`, `]`, `(url)` ──────
-      if (name === "Link") {
-        if (touches(node.from, node.to)) return; // editing → raw
-        const linkMarks = node.node.getChildren("LinkMark");
-        if (linkMarks.length < 2) return;
-        const open = linkMarks[0]; // `[`
-        const close = linkMarks.find((m) => doc.sliceString(m.from, m.to) === "]");
-        // Only decorate links that actually carry a destination (`(url)` or `[ref]`).
-        // Bare bracket spans like `array[0]`, `[!NOTE]`, or `[^fn1]` are parsed as
-        // shortcut `Link` nodes by Lezer and must keep their brackets visible.
-        if (!close || close.to >= node.to) return;
-        const textFrom = open.to;
-        const textTo = close.from;
-        hide(open.from, open.to); // `[`
-        hide(close.from, node.to); // `](url)`
-        mark(textFrom, textTo, {
-          class: "cm-lp-link",
-          attributes: { title: doc.sliceString(node.from, node.to) },
-        });
-        return;
+        // ── Inline code ────────────────────────────────────────────
+        case "InlineCode": {
+          const active = touches(from, to);
+          const marks = node.node.getChildren("CodeMark");
+          if (marks.length >= 2) {
+            const open = marks[0];
+            const close = marks[marks.length - 1];
+            mark(open.to, close.from, { class: "cm-lp-code" });
+            if (!active) {
+              hide(open.from, open.to);
+              hide(close.from, close.to);
+            }
+          }
+          return undefined;
+        }
+
+        // ── Blockquotes & Obsidian Callouts ────────────────────────
+        case "Blockquote": {
+          const first = doc.lineAt(from);
+          const last = doc.lineAt(to).number;
+          const callout = calloutOf(first.text);
+          // The `[!type]` tag is Marky's word, not the author's, so a Persian
+          // callout still puts its rule on the right.
+          const prose = doc
+            .sliceString(from, Math.min(to, from + 4000))
+            .replace(/^\s*(?:>\s*)+(?:\[![^\]]+\][+-]?)?/gm, "");
+          const dir = forcedDirection(state) ?? resolveTextDirection(prose, context) ?? context;
+          const type = callout ? CALLOUT_TYPE_ALIASES[callout[1].toLowerCase()] || "note" : null;
+          const look = type
+            ? `cm-lp-callout cm-lp-callout-${type}`
+            : `cm-lp-quote cm-lp-quote-${dir === "rtl" ? "rtl" : "ltr"}`;
+          for (let n = first.number; n <= last; n += 1) {
+            lineClass(
+              doc.line(n).from,
+              `cm-lp-line ${look}` +
+                (n === first.number ? " cm-lp-block-first" : "") +
+                (n === last ? " cm-lp-block-last" : "") +
+                (type && n === first.number ? " cm-lp-callout-head" : "") +
+                (type && dir === "rtl" ? " cm-lp-callout-rtl" : "")
+            );
+          }
+          if (type && !touches(first.from, first.to)) {
+            const tagFrom = first.from + first.text.indexOf("[!");
+            const tagTo = first.from + callout[0].length;
+            const label =
+              tagTo >= first.from + first.text.trimEnd().length
+                ? callout[1].charAt(0).toUpperCase() + callout[1].slice(1)
+                : "";
+            render(tagFrom, tagTo, new CalloutTagWidget(type, label), { atomic: true });
+          }
+          return undefined;
+        }
+        case "QuoteMark":
+          if (!touchesLine(from, to)) {
+            // Hide the `>` and a trailing space.
+            hide(from, doc.sliceString(to, to + 1) === " " ? to + 1 : to);
+          }
+          return undefined;
+
+        // ── The small HTML people write by hand ────────────────────
+        case "HTMLTag": {
+          const tag = INLINE_HTML.exec(doc.sliceString(from, to))?.[1];
+          if (!tag) return undefined;
+          let close = node.node.nextSibling;
+          const closing = `</${tag}>`;
+          while (close && doc.sliceString(close.from, close.to).toLowerCase() !== closing) {
+            close = close.nextSibling;
+          }
+          if (!close) return undefined;
+          if (!touches(from, close.to)) {
+            hide(from, to);
+            hide(close.from, close.to);
+          }
+          mark(to, close.from, { tagName: tag, class: `cm-lp-html cm-lp-${tag}` });
+          return undefined;
+        }
+
+        case "ListItem":
+          decorateItem(node.node);
+          return undefined;
+
+        // ── Horizontal rule ────────────────────────────────────────
+        case "HorizontalRule": {
+          const line = doc.lineAt(from);
+          if (!touches(line.from, line.to) && line.to > line.from) {
+            render(line.from, line.to, new HorizontalRuleWidget(), { block: true, atomic: true });
+          }
+          return undefined;
+        }
+
+        // ── Links: show only the text, hide `[`, `]`, `(url)` ──────
+        case "Link": {
+          const source = doc.sliceString(from, to);
+          const footnote = /^\[\^([^\]\s]+)\]$/.exec(source);
+          if (footnote) {
+            if (doc.sliceString(to, to + 1) === ":" && doc.lineAt(from).from === from) {
+              mark(from, to, { class: "cm-lp-fndef" });
+            } else if (!touches(from, to)) {
+              hide(from, from + 2);
+              mark(from + 2, to - 1, { class: "cm-lp-fnref" });
+              hide(to - 1, to);
+            }
+            return false;
+          }
+          const linkMarks = node.node.getChildren("LinkMark");
+          if (linkMarks.length < 2) return undefined;
+          const open = linkMarks[0]; // `[`
+          const close = linkMarks.find((m) => doc.sliceString(m.from, m.to) === "]");
+          // Only decorate links that actually carry a destination (`(url)` or `[ref]`).
+          // Bare bracket spans like `array[0]`, `[!NOTE]`, or `[^fn1]` are parsed as
+          // shortcut `Link` nodes by Lezer and must keep their brackets visible.
+          if (!close || close.to >= to) return undefined;
+          const url = node.node.getChild("URL");
+          const href = url ? doc.sliceString(url.from, url.to) : "";
+          const attributes = { title: href || source, "data-href": href };
+          if (touches(from, to)) return undefined; // editing → raw
+          hide(open.from, open.to); // `[`
+          mark(open.to, close.from, { class: "cm-lp-link", attributes });
+          hide(close.from, to); // `](url)`
+          return undefined;
+        }
+        case "URL": {
+          // A bare address. Inside a link it is hidden with the rest.
+          const parent = node.node.parent?.name;
+          if (parent === "Link" || parent === "Image" || parent === "LinkReference")
+            return undefined;
+          const href = doc.sliceString(from, to);
+          mark(from, to, { class: "cm-lp-link", attributes: { "data-href": href } });
+          return undefined;
+        }
+        default:
+          return undefined;
       }
     },
   });
+  return out;
+}
 
-  // ── Block math (`$$ … $$`) — skip line-by-line scan completely when the
-  // document has no `$$` at all (the common case for 95%+ of notes).
-  if (docContainsDoubleDollar(doc)) {
-    let protIdx = 0;
-    const isProtected = (pos) => {
-      while (protIdx < protectedRanges.length && protectedRanges[protIdx].to < pos) {
-        protIdx++;
-      }
-      if (protIdx < protectedRanges.length) {
-        const r = protectedRanges[protIdx];
-        return pos >= r.from && pos <= r.to;
-      }
-      return false;
-    };
-    const totalLines = doc.lines;
-    let ln = 1;
-    while (ln <= totalLines) {
-      const line = doc.line(ln);
-      const trimmed = line.text.trim();
-      if (isProtected(line.from)) {
-        ln += 1;
-        continue;
-      }
-      const single = /^\$\$(.+?)\$\$$/.exec(trimmed);
-      if (single) {
-        if (!touches(line.from, line.to)) {
-          render(
-            line.from,
-            line.to,
-            Decoration.replace({
-              widget: new MathWidget(single[1].trim(), line.from),
-              block: true,
-            })
-          );
-        }
-        ln += 1;
-        continue;
-      }
-      if (trimmed === "$$") {
-        let close = ln + 1;
-        while (close <= totalLines) {
-          const l2 = doc.line(close);
-          if (isProtected(l2.from) || l2.text.trim() === "$$") break;
-          close += 1;
-        }
-        if (close <= totalLines && doc.line(close).text.trim() === "$$" && close > ln + 1) {
-          const from = line.from;
-          const to = doc.line(close).to;
-          const inner = doc.sliceString(doc.line(ln + 1).from, doc.line(close - 1).to);
-          if (inner.trim() && !touches(from, to)) {
-            render(
-              from,
-              to,
-              Decoration.replace({
-                widget: new MathWidget(inner.trim(), doc.line(ln + 1).from),
-                block: true,
-              })
-            );
-          }
-          ln = close + 1;
-          continue;
-        }
-      }
-      ln += 1;
-    }
-  }
-
-  return {
-    decorations: Decoration.set(ranges, true),
-    atomics: Decoration.set(atomic, true),
-    blocks,
-    revealSpans,
-    touchSignature: computeTouchSignature(sel, revealSpans),
-  };
+/**
+ * The indentation every line of a fence shares (it is inside a list item), or
+ * null when something else stands in front of it.
+ */
+function fenceIndent(raw) {
+  const indent = /^([ \t]*)(?:`{3,}|~{3,})/.exec(raw)?.[1];
+  if (indent === undefined) return null;
+  return raw.split("\n").every((line) => !line.trim() || line.startsWith(indent)) ? indent : null;
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -1936,33 +2049,213 @@ export function blockStepTarget(doc, blocks, from, to) {
   return target.from + Math.min(from - fromLine.from, target.length);
 }
 
+const byPosition = (blocks, pos) => {
+  // Index of the first block that ends at or after `pos`.
+  let lo = 0;
+  let hi = blocks.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (blocks[mid].to < pos) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+};
+
+function buildAll(state) {
+  const blocks = topLevelBlocks(state);
+  const { ranges, atomics, widgets, spans } = decorateBlocks(state, blocks);
+  return {
+    decorations: Decoration.set(ranges, true),
+    atomics: Decoration.set(atomics, true),
+    widgets,
+    blocks,
+    near: nearSelection(state, spans),
+  };
+}
+
+/**
+ * The reveal spans on the lines the selection is on, and which of them it
+ * touches. While that answer stays the same, a cursor move changes nothing.
+ */
+function nearSelection(state, spans) {
+  const { main, ranges } = state.selection;
+  if (ranges.length !== 1 || !main.empty) return null;
+  const line = state.doc.lineAt(main.head);
+  const here = spans.filter((s) => s.from <= line.to && s.to >= line.from);
+  return { from: line.from, to: line.to, spans: here, sig: touchSignature(state.selection, here) };
+}
+
+/** Index windows `[first, end)` of `blocks` that `[from, to]` reaches, by line. */
+function windowAt(doc, blocks, from, to) {
+  const lineFrom = doc.lineAt(from).from;
+  const lineTo = doc.lineAt(to).to;
+  const first = byPosition(blocks, lineFrom);
+  let end = first;
+  while (end < blocks.length && blocks[end].from <= lineTo) end += 1;
+  return end > first ? [first, end] : null;
+}
+
+/** The parts of the note whose selected-ness differs between two selections. */
+function selectionDelta(before, after) {
+  const spans = [];
+  if (before.ranges.length === 1 && after.ranges.length === 1) {
+    const a = before.main;
+    const b = after.main;
+    if (!a.empty && !b.empty && a.from <= b.to && b.from <= a.to) {
+      // Dragging a selection across half the note: only its moving ends matter.
+      spans.push([Math.min(a.from, b.from), Math.max(a.from, b.from)]);
+      spans.push([Math.min(a.to, b.to), Math.max(a.to, b.to)]);
+      return spans;
+    }
+  }
+  for (const r of before.ranges) spans.push([r.from, r.to]);
+  for (const r of after.ranges) spans.push([r.from, r.to]);
+  return spans;
+}
+
+/** Merge overlapping index windows. */
+function mergeWindows(windows) {
+  const sorted = windows.filter(Boolean).sort((a, b) => a[0] - b[0]);
+  const merged = [];
+  for (const [from, to] of sorted) {
+    const last = merged[merged.length - 1];
+    if (last && from <= last[1]) last[1] = Math.max(last[1], to);
+    else merged.push([from, to]);
+  }
+  return merged;
+}
+
+function updateField(value, tr) {
+  const { state, startState } = tr;
+  const treeChanged = syntaxTree(state) !== syntaxTree(startState);
+  if (
+    contextDirection(state) !== contextDirection(startState) ||
+    noteNumerals(state) !== noteNumerals(startState)
+  ) {
+    return buildAll(state);
+  }
+  if (!tr.docChanged && !treeChanged) {
+    if (!tr.selection) return value;
+    const { main } = state.selection;
+    const { near } = value;
+    if (
+      near &&
+      state.selection.ranges.length === 1 &&
+      main.empty &&
+      main.head >= near.from &&
+      main.head <= near.to &&
+      touchSignature(state.selection, near.spans) === near.sig
+    ) {
+      return value;
+    }
+  }
+
+  const { doc } = state;
+  let { blocks, decorations, atomics, widgets } = value;
+  const windows = [];
+  const mapped = startState.selection.map(tr.changes);
+
+  if (tr.docChanged || treeChanged) {
+    // Blocks before and after the edit that kept their extent and kind have
+    // kept their text, and so their decorations.
+    let editFrom = tr.docChanged ? Infinity : startState.doc.length + 1;
+    let editTo = tr.docChanged ? -1 : -1;
+    tr.changes.iterChangedRanges((from, to) => {
+      editFrom = Math.min(editFrom, from);
+      editTo = Math.max(editTo, to);
+    });
+    const next = topLevelBlocks(state);
+    const shift = doc.length - startState.doc.length;
+    let head = 0;
+    const headLimit = Math.min(blocks.length, next.length);
+    while (
+      head < headLimit &&
+      blocks[head].to < editFrom &&
+      blocks[head].from === next[head].from &&
+      blocks[head].to === next[head].to &&
+      blocks[head].name === next[head].name
+    ) {
+      head += 1;
+    }
+    let tail = 0;
+    const tailLimit = headLimit - head;
+    while (tail < tailLimit) {
+      const a = blocks[blocks.length - 1 - tail];
+      const b = next[next.length - 1 - tail];
+      if (
+        a.from <= editTo ||
+        a.from + shift !== b.from ||
+        a.to + shift !== b.to ||
+        a.name !== b.name
+      )
+        break;
+      tail += 1;
+    }
+    if (tr.docChanged) {
+      decorations = decorations.map(tr.changes);
+      atomics = atomics.map(tr.changes);
+      widgets = widgets.map((w) => ({
+        from: tr.changes.mapPos(w.from, 1),
+        to: tr.changes.mapPos(w.to, -1),
+      }));
+    }
+    const dirtyFrom = head > 0 ? next[head - 1].to + 1 : 0;
+    const dirtyTo = tail > 0 ? next[next.length - tail].from - 1 : doc.length;
+    windows.push({ from: dirtyFrom, to: dirtyTo, range: [head, next.length - tail] });
+    blocks = next;
+  }
+
+  // Blocks the selection left or entered.
+  const reached = [];
+  for (const [from, to] of selectionDelta(mapped, state.selection)) {
+    reached.push(windowAt(doc, blocks, from, to));
+  }
+  if (windows.length) reached.push(windows[0].range);
+  const dirty = mergeWindows(reached);
+  const edit = windows[0];
+
+  let spans = [];
+  for (const [first, end] of dirty) {
+    const holdsEdit = edit && first <= edit.range[0] && end >= edit.range[1];
+    let from = end > first ? doc.lineAt(blocks[first].from).from : edit.from;
+    let to = end > first ? doc.lineAt(blocks[end - 1].to).to : edit.to;
+    if (holdsEdit) {
+      from = Math.min(from, edit.from);
+      to = Math.max(to, edit.to);
+    }
+    const built = decorateBlocks(state, blocks.slice(first, end));
+    const keep = (a, b) => b < from || a > to;
+    decorations = decorations.update({
+      filterFrom: from,
+      filterTo: to,
+      filter: keep,
+      add: built.ranges,
+      sort: true,
+    });
+    atomics = atomics.update({
+      filterFrom: from,
+      filterTo: to,
+      filter: keep,
+      add: built.atomics,
+      sort: true,
+    });
+    widgets = widgets
+      .filter((w) => keep(w.from, w.to))
+      .concat(built.widgets)
+      .sort((a, b) => a.from - b.from);
+    spans = spans.concat(built.spans);
+  }
+  return { decorations, atomics, widgets, blocks, near: nearSelection(state, spans) };
+}
+
 // Block widgets (fenced code, tables) and any replacement that crosses a line
 // break must be supplied by a StateField, not a ViewPlugin — hence a field.
-// It rebuilds on doc or selection change (selection drives the reveal logic),
-// and when the syntax tree grows: the parser only gets a few milliseconds up
-// front and finishes a long note in the background, so the first build can
-// see just its top part.
-const livePreviewField = StateField.define({
-  create(state) {
-    return buildDecorations(state);
-  },
-  update(value, tr) {
-    const treeChanged = syntaxTree(tr.state) !== syntaxTree(tr.startState);
-    if (tr.docChanged || treeChanged) {
-      return buildDecorations(tr.state);
-    }
-    if (tr.selection) {
-      // Fast path: if cursor/selection moved without entering or leaving any
-      // revealable span, reuse the existing DecorationSet in O(spans) with zero
-      // AST walk or widget allocation.
-      const nextSig = computeTouchSignature(tr.state.selection, value.revealSpans || []);
-      if (nextSig === value.touchSignature) {
-        return value;
-      }
-      return buildDecorations(tr.state);
-    }
-    return value;
-  },
+// It also follows the syntax tree as it grows: the parser only gets a few
+// milliseconds up front and finishes a long note in the background, so the
+// first build can see just its top part.
+export const livePreviewField = StateField.define({
+  create: buildAll,
+  update: updateField,
   provide: (field) => [
     EditorView.decorations.from(field, (v) => v.decorations),
     // Cursor motion skips over hidden markers / widgets, but not styled content.
@@ -1993,7 +2286,7 @@ export const blockStepRepair = StateEffect.define();
 const blockStepFilter = EditorState.transactionFilter.of((tr) => {
   if (tr.docChanged || !tr.selection || tr.isUserEvent("select.pointer")) return tr;
   const before = tr.startState;
-  const blocks = before.field(livePreviewField, false)?.blocks;
+  const blocks = before.field(livePreviewField, false)?.widgets;
   if (!blocks?.length) return tr;
   // Vim moves one range; multi-cursor motion is left as CodeMirror computed it.
   if (before.selection.ranges.length !== 1 || tr.newSelection.ranges.length !== 1) return tr;
@@ -2035,7 +2328,93 @@ const livePreviewTheme = EditorView.baseTheme({
     "--marky-content-font-size":
       "calc(16.5px * var(--marky-editor-font-scale, 1) * var(--marky-font-scale, 1) * var(--font-reading-scale, 1))",
     "--marky-content-line-height": "1.7",
+    "--marky-rtl-line-height": "1.85",
+    // Rendered prose is ink on paper. The syntax colours are for source.
+    "--marky-syntax-list": "currentColor",
+    "--marky-syntax-quote": "currentColor",
+    "--marky-syntax-emphasis": "currentColor",
+    "--marky-syntax-strong": "currentColor",
+    "--marky-syntax-monospace": "currentColor",
+    "--marky-syntax-meta": "var(--color-text-muted)",
   },
+  // ── Lists ─────────────────────────────────────────────────────────────────
+  // Same geometry as Read mode's lists: text at 2.05em a level, the marker
+  // hung in front of it, and wrapped lines under the text.
+  ".cm-line.cm-lp-li": {
+    paddingInlineStart: "calc(6px + var(--lp-depth, 1) * 2.05em)",
+    paddingBlock: "0.09em",
+  },
+  ".cm-lp-marker": {
+    display: "inline-block",
+    boxSizing: "border-box",
+    minWidth: "1.75em",
+    marginInlineStart: "-1.75em",
+    paddingInlineEnd: "0.5em",
+    textAlign: "end",
+    whiteSpace: "pre",
+    textIndent: "0",
+    color: "var(--color-text-muted)",
+    fontVariantNumeric: "tabular-nums",
+  },
+  ".cm-lp-bullet": { position: "relative" },
+  // The `-` is still there, unseen, so the caret and copying behave as text.
+  ".cm-lp-bullet, .cm-lp-bullet *": { color: "transparent !important" },
+  ".cm-lp-bullet::before": {
+    content: '""',
+    position: "absolute",
+    insetInlineEnd: "0.95em",
+    top: "calc(50% - 0.16em)",
+    width: "0.32em",
+    height: "0.32em",
+    boxSizing: "border-box",
+    borderRadius: "999px",
+    background: "var(--color-text-muted)",
+  },
+  // A number in the note's own digits, over the ones in the source.
+  ".cm-lp-number": { position: "relative" },
+  ".cm-lp-number, .cm-lp-number *": { color: "transparent !important" },
+  ".cm-lp-number::before": {
+    content: "attr(data-number)",
+    position: "absolute",
+    insetInlineEnd: "0.5em",
+    color: "var(--color-text-muted)",
+  },
+  '.cm-lp-bullet[data-depth="2"]::before': {
+    background: "transparent",
+    border: "1px solid var(--color-text-muted)",
+  },
+  '.cm-lp-bullet[data-depth="0"]::before': { borderRadius: "1px" },
+  ".cm-lp-done": { color: "var(--color-text-muted)" },
+  // ── Maths, footnotes, emphasis ────────────────────────────────────────────
+  ".cm-lp-math-inline": { cursor: "text", display: "inline-block" },
+  ".cm-lp-math-inline .katex": { fontSize: "1.1em" },
+  ".cm-lp-mathsrc": { fontFamily: "var(--font-family-mono)", fontSize: "0.9em" },
+  ".cm-lp-fnref": {
+    fontSize: "0.72em",
+    verticalAlign: "super",
+    lineHeight: "0",
+    fontWeight: "600",
+    color: "var(--color-accent)",
+  },
+  ".cm-lp-fnref *, .cm-lp-fndef *": { textDecoration: "none !important" },
+  ".cm-lp-fndef": { fontSize: "0.88em", color: "var(--color-text-muted)" },
+  ".cm-lp-em-rtl, .cm-lp-em-rtl *": { fontStyle: "normal !important", fontWeight: "560" },
+  ".cm-lp-kbd": {
+    display: "inline-block",
+    padding: "0 0.45em",
+    borderRadius: "6px",
+    boxShadow:
+      "inset 0 0 0 1px color-mix(in srgb, var(--color-text-primary) 14%, transparent), inset 0 -1.5px 0 0 color-mix(in srgb, var(--color-text-primary) 14%, transparent)",
+    fontSize: "0.82em",
+    lineHeight: "1.6",
+  },
+  ".cm-lp-mark": {
+    color: "inherit",
+    borderRadius: "3px",
+    backgroundColor: "color-mix(in srgb, var(--color-accent) 22%, transparent)",
+  },
+  ".cm-lp-sub, .cm-lp-sup": { fontSize: "0.75em", lineHeight: "0" },
+  ".cm-lp-underline": { opacity: "0.35" },
   // A flat top pad on every level, matching the preview sheet's heading
   // `margin-top`. Without it Read mode gave a heading room to breathe and Live
   // mode gave it none, so the same document had two different rhythms.
@@ -2154,7 +2533,8 @@ const livePreviewTheme = EditorView.baseTheme({
     width: "1.03em",
     height: "1.03em",
     margin: "0",
-    marginInlineEnd: "0.6em",
+    marginInlineStart: "-1.75em",
+    marginInlineEnd: "0.72em",
     verticalAlign: "-0.17em",
     borderRadius: "5px",
     background: "transparent center / 100% 100% no-repeat",
@@ -2271,6 +2651,11 @@ const livePreviewTheme = EditorView.baseTheme({
     borderRadius: "8px",
     transition: "background-color 140ms ease, color 140ms ease",
   },
+  ".cm-lp-render .code-block-title + .code-block-lang.cm-lp-langpick": {
+    marginInlineStart: "auto",
+    marginInlineEnd: "0",
+  },
+  ".cm-lp-render .code-block-title ~ .cm-lp-wrapbtn": { marginLeft: "4px" },
   ".cm-lp-render .code-block-lang.cm-lp-langpick:hover": {
     color: "var(--color-accent)",
     backgroundColor: "color-mix(in srgb, var(--color-accent) 12%, transparent)",
@@ -2570,7 +2955,7 @@ const livePreviewTheme = EditorView.baseTheme({
     textUnderlineOffset: "3px",
     cursor: "pointer",
   },
-  ".cm-lp-wikilink-missing": {
+  ".cm-lp-wikilink-missing, .cm-lp-wikilink-missing *": {
     color: "#d97706",
     textDecorationColor: "rgba(217, 119, 6, 0.45)",
   },
@@ -2591,12 +2976,51 @@ const livePreviewTheme = EditorView.baseTheme({
     padding: "0.02em 0.35em",
     fontSize: "0.9em",
   },
+  // Callouts, a line at a time: every line carries the tint and the rule, and
+  // the first and last close the card. Tinted with transparency, because the
+  // selection is painted underneath the lines.
   ".cm-lp-callout": {
-    backgroundColor: "color-mix(in srgb, var(--color-accent) 6%, var(--color-bg-editor))",
+    "--callout-color": "var(--color-accent)",
+    backgroundColor: "color-mix(in srgb, var(--callout-color) 8%, transparent)",
+    borderLeft: "3px solid var(--callout-color)",
   },
-  ".cm-lp-callout-head": {
+  ".cm-line.cm-lp-callout": { paddingInline: "1.05em" },
+  ".cm-lp-callout.cm-lp-callout-rtl": {
+    borderLeft: "none",
+    borderRight: "3px solid var(--callout-color)",
+  },
+  ".cm-lp-callout.cm-lp-block-first": {
+    borderTopLeftRadius: "14px",
+    borderTopRightRadius: "14px",
+    paddingTop: "0.6em",
+  },
+  ".cm-lp-callout.cm-lp-block-last": {
+    borderBottomLeftRadius: "14px",
+    borderBottomRightRadius: "14px",
+    paddingBottom: "0.7em",
+  },
+  ".cm-lp-callout-head, .cm-lp-callout-head *": {
     fontWeight: "600",
+    color: "var(--callout-color)",
   },
+  ".cm-lp-callout-tag": {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: "0.5em",
+    marginInlineEnd: "0.5em",
+    verticalAlign: "-0.14em",
+    cursor: "text",
+  },
+  ".cm-lp-callout-info, .cm-lp-callout-todo, .cm-lp-callout-abstract": {
+    "--callout-color": "#2563eb",
+  },
+  ".cm-lp-callout-tip, .cm-lp-callout-success": { "--callout-color": "#16a34a" },
+  ".cm-lp-callout-warning, .cm-lp-callout-question": { "--callout-color": "#d97706" },
+  ".cm-lp-callout-danger, .cm-lp-callout-failure, .cm-lp-callout-bug": {
+    "--callout-color": "#dc2626",
+  },
+  ".cm-lp-callout-example": { "--callout-color": "#7c3aed" },
+  ".cm-lp-callout-quote": { "--callout-color": "var(--color-text-muted)" },
 });
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -2674,6 +3098,14 @@ function buildObsidianInlineDecorations(view) {
       }
       lastLineNumber = line.number;
       const text = line.text;
+
+      // The mark `flipDirection` puts at the head of a block does its work
+      // unseen. Source mode shows it.
+      for (const m of text.matchAll(/[\u200E\u200F]/g)) {
+        const at = line.from + m.index;
+        decos.push(hiddenDeco.range(at, at + 1));
+        atomics.push(hiddenDeco.range(at, at + 1));
+      }
 
       // 1. Wikilinks `[[target]]` / `[[target|alias]]`
       if (text.includes("[[")) {
@@ -2782,7 +3214,7 @@ function buildObsidianInlineDecorations(view) {
   };
 }
 
-function createObsidianInlinePlugin(onNavigateWikiLink) {
+function createObsidianInlinePlugin(onNavigateWikiLink, onOpenExternal) {
   return ViewPlugin.define(
     (view) => ({
       ...buildObsidianInlineDecorations(view),
@@ -2798,6 +3230,16 @@ function createObsidianInlinePlugin(onNavigateWikiLink) {
         EditorView.atomicRanges.of((view) => view.plugin(plugin)?.atomics ?? Decoration.none),
         EditorView.domEventHandlers({
           mousedown(event) {
+            // A plain click edits a link; with ⌘/Ctrl it follows it.
+            if (!event.metaKey && !event.ctrlKey) return false;
+            const href = event.target
+              ?.closest?.(".cm-lp-link[data-href]")
+              ?.getAttribute("data-href");
+            if (href && onOpenExternal) {
+              event.preventDefault();
+              onOpenExternal(href);
+              return true;
+            }
             if (!onNavigateWikiLink) return false;
             const linkEl = event.target?.closest?.(".cm-lp-wikilink[data-wikilink-target]");
             if (!linkEl) return false;
@@ -2821,9 +3263,11 @@ function createObsidianInlinePlugin(onNavigateWikiLink) {
 
 export function livePreview(options = {}) {
   return [
-    livePreviewDirectionFacet.of(options?.textDirection || "auto"),
     livePreviewField,
-    createObsidianInlinePlugin(options?.onNavigateWikiLink || null),
+    createObsidianInlinePlugin(
+      options?.onNavigateWikiLink || null,
+      options?.onOpenExternal || null
+    ),
     blockStepFilter,
     livePreviewTheme,
     ...widgetSelectionHighlight(),

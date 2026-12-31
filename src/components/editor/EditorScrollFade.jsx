@@ -134,6 +134,7 @@ const EditorScrollFade = forwardRef(
           onScroll={syncEdges}
           className="no-scrollbar flex min-h-0 w-full flex-1 flex-col overflow-y-auto"
           style={{
+            overflowAnchor: "none",
             maskImage: mask,
             WebkitMaskImage: mask,
             maskComposite: mask ? "add" : undefined,

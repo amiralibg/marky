@@ -9,7 +9,9 @@ import {
   resolvePropertiesDirection,
   isRTLLine,
   findIsolateRuns,
-  isolateBidiRuns,
+  detectDocumentDirection,
+  resolveGroupDirection,
+  resolveTextDirection,
 } from "./bidi";
 
 const runsOf = (text, base) => findIsolateRuns(text, base).map((r) => text.slice(r.start, r.end));
@@ -196,49 +198,51 @@ describe("findIsolateRuns", () => {
   });
 });
 
-describe("isolateBidiRuns", () => {
-  const render = (html) => {
-    const root = document.createElement("div");
-    root.innerHTML = html;
-    document.body.appendChild(root);
-    return root;
-  };
-
-  it("wraps RTL runs of an LTR paragraph in <bdi>", () => {
-    const root = render('<p dir="auto">Marquee shows «مشاور و مدرس» and scrolls.</p>');
-    isolateBidiRuns(root);
-    expect(root.querySelectorAll("bdi")).toHaveLength(1);
-    expect(root.querySelector("bdi").textContent).toBe("مشاور و مدرس");
-    expect(root.textContent).toBe("Marquee shows «مشاور و مدرس» and scrolls.");
+describe("resolveTextDirection", () => {
+  it("reads a Persian sentence as Persian when it opens with a Latin name", () => {
+    expect(resolveTextDirection("React یک کتابخانه جاوااسکریپت است.")).toBe("rtl");
+    expect(resolveTextDirection("Next.js چیست؟")).toBe("rtl");
+    expect(resolveTextDirection("**Docker** را نصب کنید")).toBe("rtl");
+    expect(resolveTextDirection("`npm run build` را اجرا کنید")).toBe("rtl");
+    expect(resolveTextDirection("https://example.com/a/b را باز کنید")).toBe("rtl");
   });
 
-  it("leaves pure-LTR documents untouched", () => {
-    const root = render("<p>nothing to isolate here</p>");
-    isolateBidiRuns(root);
-    expect(root.querySelectorAll("bdi")).toHaveLength(0);
+  it("reads an English sentence as English when it opens with a Persian word", () => {
+    expect(resolveTextDirection("سلام is the Persian word for hello, used every day")).toBe("ltr");
   });
 
-  it("does not touch code blocks", () => {
-    const root = render('<pre><code>const x = "سلام" + "hi";</code></pre>');
-    isolateBidiRuns(root);
-    expect(root.querySelectorAll("bdi")).toHaveLength(0);
+  it("lets the surroundings settle a mixed fragment", () => {
+    expect(resolveTextDirection("React و Vue", "rtl")).toBe("rtl");
+    expect(resolveTextDirection("Learn فارسی", "ltr")).toBe("ltr");
   });
 
-  it("isolates inline elements whose whole text is an opposite-direction run without extra <bdi>", () => {
-    const root = render('<p dir="auto">hello <strong>سلام</strong> → <strong>خداحافظ</strong></p>');
-    isolateBidiRuns(root);
-    expect(root.querySelectorAll("bdi")).toHaveLength(0);
-    const strongs = root.querySelectorAll("strong");
-    expect(strongs[0].getAttribute("dir")).toBe("rtl");
-    expect(strongs[0].style.unicodeBidi).toBe("isolate");
-    expect(strongs[1].getAttribute("dir")).toBe("rtl");
-    expect(strongs[1].style.unicodeBidi).toBe("isolate");
+  it("obeys an explicit mark at the start", () => {
+    expect(resolveTextDirection("\u200FHello there")).toBe("rtl");
+    expect(resolveTextDirection("\u200Eسلام دنیا")).toBe("ltr");
   });
 
-  it("preserves the full text content of a mixed document", () => {
-    const source = "Pick «سایر» or skip category → no template chips.";
-    const root = render(`<li dir="auto">${source}</li>`);
-    isolateBidiRuns(root);
-    expect(root.textContent).toBe(source);
+  it("has no opinion about numbers and symbols", () => {
+    expect(resolveTextDirection("2.0 — 100%")).toBe(null);
+  });
+});
+
+describe("resolveGroupDirection and detectDocumentDirection", () => {
+  it("treats a list of Latin names with Persian items as Persian", () => {
+    expect(resolveGroupDirection("React\nVue\nزیرمورد فارسی")).toBe("rtl");
+    expect(resolveGroupDirection("one two three four five six سلام")).toBe("ltr");
+  });
+
+  it("judges a note by its prose, not its code", () => {
+    const note =
+      "---\ntitle: Setup guide\n---\n\nراهنمای نصب برنامه\n\n```sh\nnpm install --save something very long\n```\n";
+    expect(detectDocumentDirection(note)).toBe("rtl");
+    expect(detectDocumentDirection("# Hello\n\nplain text")).toBe("ltr");
+    expect(detectDocumentDirection("123")).toBe(null);
+  });
+});
+
+describe("findIsolateRuns with Persian commas", () => {
+  it("keeps a Persian list of Latin names in reading order", () => {
+    expect(runsOf("از React، Vue، Svelte استفاده کن", "rtl")).toEqual(["React", "Vue", "Svelte"]);
   });
 });
