@@ -89,7 +89,7 @@ function RaceDemo() {
         <span>Marky 1.11</span>
         <i style={{ "--time": "0.87s" } as React.CSSProperties} />
         <b>0.87 s</b>
-        <span>This version</span>
+        <span>Marky 1.12</span>
         <i style={{ "--time": "0.12s" } as React.CSSProperties} />
         <b>0.12 s</b>
       </div>
