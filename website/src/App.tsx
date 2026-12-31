@@ -2,12 +2,14 @@ import { useEffect, useState } from "react";
 import CommandPalette from "./components/CommandPalette";
 import Footer from "./components/Footer";
 import Nav from "./components/Nav";
+import Secrets from "./components/Secrets";
+import ViewSwitch from "./components/ViewSwitch";
 import { AuthProvider } from "./lib/auth";
 import { useDocumentMeta } from "./lib/meta";
 import { useLocation } from "./lib/router";
 import { applyTheme, oppositeTheme, readTheme, type Theme } from "./lib/theme";
 import { NotFound, PAGES } from "./pages";
-import { findRoute } from "./routes";
+import { findRoute, HOME } from "./routes";
 
 /** `path: "*"` is the marker useDocumentMeta reads to add noindex. */
 const NOT_FOUND = {
@@ -62,6 +64,8 @@ export default function App() {
       />
       <Page />
       <Footer />
+      {path === HOME.path && <ViewSwitch />}
+      <Secrets />
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}

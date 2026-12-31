@@ -1,29 +1,47 @@
+import { useState } from "react";
 import { Link } from "../lib/router";
 
+/** A page that does not exist is a link to a note nobody has written yet. */
 export default function NotFound() {
+  const [writing, setWriting] = useState(false);
+  const name =
+    decodeURIComponent(window.location.pathname.replace(/^\/+|\/+$/g, "")) || "this page";
   return (
-    <main className="mx-auto max-w-[1280px] px-6 py-24 md:px-10 md:py-32">
-      <p className="kicker">404</p>
-      <h1 className="display mt-4 max-w-[14ch] text-[clamp(40px,8vw,72px)]">
-        There is no page here.
+    <main className="section-x py-24 md:py-32">
+      <h1 className="display max-w-[18ch] break-words text-[clamp(36px,7vw,72px)]">
+        <span className="hero-bracket">[[</span>
+        <bdi className="missing-link">{name}</bdi>
+        <span className="hero-bracket">]]</span>
       </h1>
-      <p className="lede mt-6 max-w-[30rem]">
-        The link may be from an older version of the site, or a typo. The pages that do exist are
-        one click away.
+      <p className="lede mt-6 max-w-[32rem]">
+        A link to a note that does not exist yet. In Marky you would click it and start writing. You
+        can here too, though nothing you write leaves this page.
       </p>
+      {writing ? (
+        <textarea
+          autoFocus
+          defaultValue={`# ${name}\n\n`}
+          aria-label={`A new note called ${name}`}
+          onFocus={(event) => {
+            const end = event.target.value.length;
+            event.target.setSelectionRange(end, end);
+          }}
+          className="missing-note paper-surface"
+          dir="auto"
+        />
+      ) : null}
       <div className="mt-8 flex flex-wrap gap-3 text-[14px]">
         <Link
           to="/"
-          className="btn-accent inline-flex h-10 items-center rounded-pill px-4 font-medium"
+          className="btn-accent inline-flex h-11 items-center rounded-pill px-5 font-medium"
         >
           Back to the start
         </Link>
-        <Link
-          to="/changelog"
-          className="inline-flex h-10 items-center rounded-sm border border-line bg-surface px-4 font-medium text-ink-soft hover:text-ink"
-        >
-          Changelog
-        </Link>
+        {!writing && (
+          <button type="button" className="chip !min-h-11 !px-5" onClick={() => setWriting(true)}>
+            Create the note
+          </button>
+        )}
       </div>
     </main>
   );

@@ -1,5 +1,6 @@
 import { Plus } from "lucide-react";
 import { useReveal } from "../lib/motion";
+import SectionHead from "./SectionHead";
 import { FAQ } from "./faqData";
 
 /**
@@ -24,21 +25,14 @@ function Answer({ text }: { text: string }) {
 }
 
 export default function Faq() {
-  const headingRef = useReveal<HTMLDivElement>();
   const listRef = useReveal<HTMLDivElement>();
 
   return (
     <section id="faq" className="section-x scroll-mt-16 py-20 md:py-28">
-      <div
-        ref={headingRef}
-        className="reveal grid gap-5 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] lg:items-end lg:gap-16"
-      >
-        <h2 className="display text-[clamp(36px,6.5vw,72px)]">The things people ask first.</h2>
-        <p className="lede max-w-[34rem]">
-          Mostly about where the files live and what talks to the network. Short answers, and none
-          of them are “it depends”.
-        </p>
-      </div>
+      <SectionHead title="The things people ask first.">
+        Mostly about where the files live and what talks to the network. Short answers, and none of
+        them are “it depends”.
+      </SectionHead>
 
       {/* The app's list surface: raised paper, hairline rows. */}
       <div ref={listRef} className="reveal paper-surface mt-10 px-5 md:mt-14 md:px-8">

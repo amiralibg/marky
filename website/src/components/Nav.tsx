@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { GITHUB_REPO_URL } from "../lib/releases";
 import { Link } from "../lib/router";
+import Logo from "./Logo";
 import type { Theme } from "../lib/theme";
 import { ROUTES } from "../routes";
 
@@ -32,6 +33,7 @@ type NavLink = {
  */
 const LINKS: NavLink[] = [
   { href: "/#features", label: "Features" },
+  { href: "/#bidi", label: "RTL", wide: true },
   { href: "/#screenshots", label: "Screens", wide: true },
   { href: "/#graph", label: "Graph", wide: true },
   { href: "/#mcp", label: "MCP" },
@@ -82,10 +84,7 @@ export default function Nav({ onOpenPalette, theme, onToggleTheme, path }: Props
   return (
     <header className="sticky top-0 z-40 bg-canvas/90 backdrop-blur-md">
       <div className="mx-auto flex h-14 max-w-[1280px] items-center justify-between px-6 md:px-10">
-        <Link to="/" className="flex items-center gap-2.5">
-          <img src="/icon.png" alt="" width={24} height={24} className="rounded-sm" />
-          <span className="text-[15px] font-semibold tracking-[-0.02em]">Marky</span>
-        </Link>
+        <Logo />
 
         <nav className="hidden items-center gap-1 sm:flex" aria-label="Primary">
           {LINKS.map((link) =>

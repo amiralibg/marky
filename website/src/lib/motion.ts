@@ -50,3 +50,27 @@ export function useReveal<T extends HTMLElement>(options: { threshold?: number }
 
   return ref;
 }
+
+/**
+ * Whether an element is on screen, for loops that should only run while someone
+ * can see them. `once` latches the first sighting instead.
+ */
+export function useInView<T extends HTMLElement>({ once = false, margin = "0px" } = {}) {
+  const ref = useRef<T>(null);
+  const [inView, setInView] = useState(false);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const io = new IntersectionObserver(
+      ([entry]) => {
+        if (once && !entry.isIntersecting) return;
+        setInView(entry.isIntersecting);
+        if (once) io.disconnect();
+      },
+      { threshold: 0.35, rootMargin: margin }
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [once, margin]);
+  return [ref, inView] as const;
+}

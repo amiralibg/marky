@@ -30,10 +30,10 @@
   --color-accent-dim: rgb(109 92 224 / 0.13);
   --color-dusk: #131217;
 
-  --font-display: "Hanken Grotesk", ui-sans-serif, system-ui, sans-serif;
-  --font-sans: "Hanken Grotesk", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Hanken Grotesk", "Vazirmatn", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Hanken Grotesk", "Vazirmatn", ui-sans-serif, system-ui, sans-serif;
   --font-serif: "Newsreader", "Iowan Old Style", Georgia, serif;
-  --font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", monospace;
+  --font-mono: "JetBrains Mono", "Vazirmatn", ui-monospace, "SFMono-Regular", monospace;
 
   --radius-sm: 8px;
   --radius-md: 14px;
@@ -147,7 +147,7 @@ a {
 /* The one filled action in a view. A pill, as every button in the app is. */
 .btn-accent {
   background: var(--color-accent);
-  color: #fff;
+  color: var(--on-accent, #fff);
   transition:
     background-color 140ms ease,
     transform 140ms cubic-bezier(0.2, 0, 0, 1);
@@ -155,7 +155,7 @@ a {
 
 .btn-accent:hover {
   background: var(--color-accent-hover);
-  color: #fff;
+  color: var(--on-accent, #fff);
 }
 
 .btn-accent:active {
@@ -310,7 +310,20 @@ summary:focus-visible {
   --enter-delay: 200ms;
 }
 
-/* The headline's wiki link, set the way Live mode sets one. */
+/* ---- The headline's wiki link ---------------------------------------------
+   Typed in front of you: two brackets, a word, two brackets, and it is a link.
+   Pointing at it shows the card the app shows. */
+.hero-wiki {
+  position: relative;
+  display: inline-block;
+  white-space: nowrap;
+}
+
+.hero-word {
+  display: inline-block;
+  vertical-align: bottom;
+}
+
 .hero-link {
   color: var(--color-accent-text);
   text-decoration: underline dashed 0.03em;
@@ -319,8 +332,299 @@ summary:focus-visible {
 }
 
 .hero-bracket {
+  display: inline-block;
   color: color-mix(in srgb, var(--color-ink) 28%, transparent);
   font-weight: 400;
+}
+
+.hero-caret {
+  display: none;
+}
+
+.hero-card {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 10px);
+  inset-inline-start: 0.9em;
+  width: min(300px, 74vw);
+  padding: 16px 18px;
+  border-radius: var(--radius-md);
+  background: var(--color-raised);
+  box-shadow: var(--pop-shadow);
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.55;
+  letter-spacing: 0;
+  white-space: normal;
+  color: var(--color-ink-soft);
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(-4px) scale(0.98);
+  transform-origin: 20% 0;
+  transition:
+    opacity 140ms ease,
+    transform 180ms cubic-bezier(0.2, 0, 0, 1),
+    visibility 140ms;
+}
+
+.hero-card b {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 17px;
+  font-weight: 650;
+  color: var(--color-ink);
+}
+
+/* Nothing to point with on a phone, and no room: hidden is not enough, since
+   the card would still widen the page. */
+@media (max-width: 767px), (hover: none) {
+  .hero-card {
+    display: none;
+  }
+}
+
+/* The entrance leaves each block its own layer; the card has to clear the
+   window below it. */
+#top > .enter:first-child {
+  position: relative;
+  z-index: 2;
+}
+
+.hero-link:focus-visible {
+  outline-offset: 0.05em;
+}
+
+.hero-wiki:has(.hero-link:hover) .hero-card,
+.hero-wiki:has(.hero-link:focus-visible) .hero-card {
+  opacity: 1;
+  visibility: visible;
+  transform: none;
+  transition-delay: 160ms;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .hero-bracket {
+    animation: type-in 1ms linear both;
+    transition: transform 260ms cubic-bezier(0.2, 0, 0, 1);
+  }
+
+  .hero-wiki > .hero-bracket:first-child {
+    animation-delay: 620ms;
+  }
+
+  /* The word arrives a letter at a time. */
+  .hero-word {
+    clip-path: inset(-0.2em 100% -0.3em 0);
+    animation: type-word 420ms steps(4, end) 860ms forwards;
+  }
+
+  .hero-word .hero-link {
+    animation: become-link 320ms ease 1650ms both;
+  }
+
+  .hero-wiki > .hero-bracket:nth-of-type(3) {
+    animation-delay: 1420ms;
+  }
+
+  .hero-caret {
+    position: absolute;
+    display: block;
+    top: 0.12em;
+    inset-inline-start: 0;
+    width: 0.035em;
+    height: 0.86em;
+    background: var(--color-accent);
+    animation:
+      caret-walk 1000ms steps(1, end) 560ms both,
+      caret-gone 1ms linear 2300ms forwards;
+  }
+
+  .hero-wiki:hover .hero-bracket:first-child {
+    transform: translateX(-0.06em);
+  }
+
+  .hero-wiki:hover .hero-bracket:nth-of-type(3) {
+    transform: translateX(0.06em);
+  }
+}
+
+@keyframes type-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes type-word {
+  to {
+    clip-path: inset(-0.2em -0.1em -0.3em 0);
+  }
+}
+
+@keyframes become-link {
+  from {
+    color: var(--color-ink);
+    text-decoration-color: transparent;
+  }
+}
+
+@keyframes caret-walk {
+  0% {
+    inset-inline-start: 0;
+  }
+  8% {
+    inset-inline-start: 21%;
+  }
+  42% {
+    inset-inline-start: 36%;
+  }
+  52% {
+    inset-inline-start: 48%;
+  }
+  62% {
+    inset-inline-start: 62%;
+  }
+  72% {
+    inset-inline-start: 78%;
+  }
+  88%,
+  100% {
+    inset-inline-start: 101%;
+  }
+}
+
+@keyframes caret-gone {
+  to {
+    opacity: 0;
+  }
+}
+
+/* The app window leans back while it waits, and sits up as you scroll to it. */
+@media (prefers-reduced-motion: no-preference) and (min-width: 768px) {
+  @supports (animation-timeline: scroll()) {
+    .hero-window {
+      transform-origin: 50% 0;
+      animation: sit-up linear both;
+      animation-timeline: scroll(root);
+      animation-range: 0 420px;
+    }
+  }
+}
+
+@keyframes sit-up {
+  from {
+    transform: perspective(1600px) rotateX(11deg) scale(0.965);
+  }
+  to {
+    transform: perspective(1600px) rotateX(0deg) scale(1);
+  }
+}
+
+/* Headings rise a word at a time, each out from under its own line. */
+.word {
+  display: inline-block;
+  overflow: hidden;
+  vertical-align: bottom;
+  padding: 0.08em 0.02em 0.14em;
+  margin: -0.08em -0.02em -0.14em;
+}
+
+.word > span {
+  display: inline-block;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .words .word > span {
+    transform: translateY(115%);
+  }
+
+  .words .words-after {
+    opacity: 0;
+    translate: 0 10px;
+  }
+
+  .words[data-revealed] .word > span {
+    transform: none;
+    transition: transform 720ms cubic-bezier(0.16, 1, 0.3, 1);
+    transition-delay: calc(var(--i) * 55ms);
+  }
+
+  .words[data-revealed] .words-after {
+    opacity: 1;
+    translate: none;
+    transition:
+      opacity 480ms ease 260ms,
+      translate 560ms cubic-bezier(0.2, 0, 0, 1) 260ms;
+  }
+}
+
+/* The edge drawn from one section to the next. */
+.edge {
+  display: block;
+  width: 100%;
+  height: clamp(90px, 13vw, 180px);
+  overflow: visible;
+}
+
+.edge path {
+  fill: none;
+  stroke: var(--color-line-strong);
+  stroke-width: 1.5;
+  stroke-dasharray: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+.edge-dot {
+  display: block;
+  position: relative;
+  inset-inline-start: 63.33%;
+  width: 14px;
+  height: 14px;
+  margin: -4px -7px 0;
+  border-radius: 50%;
+  border: 1px solid var(--color-accent);
+  background: color-mix(in srgb, var(--color-accent) 30%, var(--color-surface));
+}
+
+.edge-dot-flip {
+  inset-inline-start: 36.67%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @supports (animation-timeline: view()) {
+    .edge path {
+      stroke: var(--color-accent);
+      animation: draw linear both;
+      animation-timeline: view();
+      animation-range: entry 60% cover 55%;
+    }
+
+    .edge-dot {
+      animation: arrive linear both;
+      animation-timeline: view();
+      animation-range: cover 28% cover 40%;
+    }
+  }
+}
+
+/* `non-scaling-stroke` measures dashes on screen, not along the path's own
+   length, so the line is uncovered from above instead of dashed out. */
+.edge path {
+  stroke-dasharray: none;
+}
+
+@keyframes draw {
+  from {
+    clip-path: inset(-2px -2px 100% -2px);
+  }
+  to {
+    clip-path: inset(-2px);
+  }
+}
+
+@keyframes arrive {
+  from {
+    scale: 0;
+  }
 }
 
 /* Generic section reveal, used by headings and panels. */
@@ -357,6 +661,44 @@ summary:focus-visible {
   box-shadow:
     0 0 0 1px var(--color-accent),
     0 0 0 4px var(--color-accent-dim);
+}
+
+/* A feature told in a sentence, without a card of its own. */
+.rest {
+  padding-top: 16px;
+  border-top: 1px solid var(--color-line);
+}
+
+.rest[data-lit] {
+  border-top-color: var(--color-accent);
+}
+
+/* A quiet pill button. */
+.chip {
+  display: inline-flex;
+  min-height: 36px;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 14px;
+  border-radius: var(--radius-pill);
+  background: var(--color-raised);
+  box-shadow: 0 0 0 1px var(--color-line);
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--color-ink-soft);
+  transition:
+    color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.chip:hover {
+  color: var(--color-ink);
+  box-shadow: 0 0 0 1px var(--color-line-strong);
+}
+
+.chip[aria-pressed="true"] {
+  color: var(--color-accent-text);
+  box-shadow: 0 0 0 1px var(--color-accent);
 }
 
 /* The mono badge the app sets beside an HTML document's name. */
@@ -523,15 +865,12 @@ summary:focus-visible {
 .marky-live-dash {
   inset-inline-start: -1.1em;
   inset-inline-end: auto;
+  top: 0.68em;
+  width: 0.34em;
+  height: 0.34em;
   padding: 0;
-}
-
-.marky-doc li.task .marky-live-dash {
-  inset-inline-start: -1em;
-}
-
-.marky-live-bracket {
-  color: var(--app-mark);
+  border-radius: 50%;
+  background: var(--app-text-3);
 }
 
 .marky-link {
@@ -841,4 +1180,1268 @@ summary:focus-visible {
   display: block;
   border-radius: clamp(8px, 1.6vw, 20px);
   box-shadow: 0 0 0 1px var(--color-line-strong);
+}
+
+/* ---- Any of the app's accents, on this page -------------------------------
+   One picked colour; the shades the site needs are mixed from it. */
+:root[data-accent] {
+  --color-accent: var(--picked);
+  --color-accent-hover: color-mix(in oklab, var(--picked) 86%, black);
+  --color-accent-text: color-mix(in oklab, var(--picked) 72%, black);
+  --color-accent-dim: color-mix(in srgb, var(--picked) 14%, transparent);
+}
+
+:root[data-accent][data-theme="dark"] {
+  --color-accent: color-mix(in oklab, var(--picked) 84%, white);
+  --color-accent-hover: color-mix(in oklab, var(--picked) 74%, white);
+  --color-accent-text: color-mix(in oklab, var(--picked) 74%, white);
+}
+
+/* White lettering does not hold on the lighter ones. */
+:root:is(
+  [data-accent="yellow"],
+  [data-accent="teal"],
+  [data-accent="orange"],
+  [data-accent="lavender"],
+  [data-accent="pink"],
+  [data-accent="green"]
+) {
+  --on-accent: #17151f;
+}
+
+:root[data-accent][data-theme="dark"] {
+  --on-accent: #17151f;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @property --color-accent {
+    syntax: "<color>";
+    inherits: true;
+    initial-value: #6d5ce0;
+  }
+
+  :root {
+    transition: --color-accent 420ms ease;
+  }
+}
+
+/* ---- Source and Read, side by side ---------------------------------------- */
+.wipe {
+  position: relative;
+  overflow: hidden;
+  border-radius: var(--radius-lg);
+  font-size: clamp(13px, 2.9vw, 17px);
+}
+
+.wipe-layer {
+  padding: 28px clamp(18px, 7vw, 96px);
+  white-space: nowrap;
+}
+
+.wipe-layer > div {
+  display: flex;
+  align-items: center;
+}
+
+.wipe-source {
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--color-ink) 4.5%, var(--color-raised));
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+  color: var(--color-ink-soft);
+  clip-path: inset(0 calc(100% - var(--cut)) 0 0);
+}
+
+.wipe-h1 {
+  font-size: 2.1em;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+}
+
+.wipe mark {
+  padding: 0 0.2em;
+  border-radius: 3px;
+  color: inherit;
+  background: color-mix(in srgb, var(--color-accent) 22%, transparent);
+}
+
+.wipe code {
+  padding: 0.1em 0.4em;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--color-ink) 8%, transparent);
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+}
+
+.wipe math {
+  font-size: 1.15em;
+}
+
+.wipe-link {
+  color: var(--color-accent-text);
+  text-decoration: underline dashed 1px;
+  text-underline-offset: 3px;
+}
+
+.wipe-task {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3em;
+}
+
+.wipe-task i {
+  width: 1.05em;
+  height: 1.05em;
+  margin-inline-end: 0.4em;
+  border-radius: 5px;
+  box-shadow: inset 0 0 0 1.5px var(--color-line-strong);
+}
+
+.wipe-task.is-done {
+  color: var(--color-ink-faint);
+}
+
+.wipe-task.is-done i {
+  background: var(--color-accent);
+  box-shadow: none;
+}
+
+.wipe-callout {
+  display: block;
+  padding: 0.45em 1em;
+  border-radius: var(--radius-md);
+  border-inline-start: 3px solid #16a34a;
+  background: color-mix(in srgb, #16a34a 9%, transparent);
+  color: #15803d;
+  font-weight: 600;
+  text-align: start;
+}
+
+[data-theme="dark"] .wipe-callout {
+  color: #4ade80;
+}
+
+.wipe-bar {
+  position: absolute;
+  inset-block: 0;
+  left: var(--cut);
+  width: 2px;
+  margin-left: -1px;
+  background: var(--color-accent);
+  pointer-events: none;
+}
+
+.wipe-knob {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 14px;
+  height: 44px;
+  border-radius: var(--radius-pill);
+  border: 3px solid var(--color-raised);
+  background: var(--color-accent);
+  translate: -50% -50%;
+}
+
+/* The range input is the handle: over everything, invisible, and it brings
+   the keyboard and screen reader behaviour with it. */
+.wipe-range {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: ew-resize;
+  touch-action: pan-y;
+}
+
+.wipe:has(.wipe-range:focus-visible) {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 3px;
+}
+
+/* ---- The direction playground --------------------------------------------- */
+.bidi-input {
+  width: 100%;
+  padding: 6px 0 2px;
+  background: none;
+  border: 0;
+  outline: none;
+  font: 500 18px/1.6 var(--font-sans);
+  color: var(--color-ink);
+}
+
+.paper-surface:has(.bidi-input:focus-visible) {
+  box-shadow: 0 0 0 2px var(--color-accent);
+}
+
+.bidi-line {
+  min-height: 3.6em;
+  margin: 12px 0 0;
+  font-size: clamp(19px, 2.3vw, 26px);
+  line-height: 1.8;
+  font-weight: 500;
+  text-align: start;
+}
+
+/* Movable only where Marky has already put the words in order: an inline-block
+   is an object to the browser's own ordering, and the left-hand line has to be
+   exactly what a browser does with plain text. */
+.bidi-line[data-marky] [data-token] {
+  display: inline-block;
+}
+
+.bidi-run {
+  color: var(--color-accent-text);
+}
+
+/* ---- Feature demos --------------------------------------------------------- */
+.demo {
+  display: grid;
+  min-height: 208px;
+  place-items: center;
+  padding: 24px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--color-ink) 3.5%, var(--color-raised));
+}
+
+.demo-wide {
+  min-height: 132px;
+}
+
+@media (min-width: 1024px) {
+  .demo-wide {
+    align-self: stretch;
+    flex: 1 0 52%;
+  }
+}
+
+.demo-folder {
+  position: relative;
+  width: 220px;
+  height: 150px;
+}
+
+.folder-back,
+.folder-front {
+  position: absolute;
+  inset-inline: 0;
+  bottom: 0;
+  border-radius: var(--radius-md);
+}
+
+.folder-back {
+  height: 112px;
+  background: color-mix(in oklab, var(--color-accent) 26%, var(--color-surface));
+}
+
+.folder-back::before {
+  content: "";
+  position: absolute;
+  top: -12px;
+  inset-inline-start: 0;
+  width: 42%;
+  height: 24px;
+  border-radius: 10px 10px 0 0;
+  background: inherit;
+}
+
+.folder-front {
+  z-index: 2;
+  display: flex;
+  height: 78px;
+  flex-direction: column;
+  justify-content: flex-end;
+  padding: 12px 16px;
+  background: color-mix(in oklab, var(--color-accent) 15%, var(--color-surface));
+  font-size: 12px;
+  color: var(--color-ink-soft);
+}
+
+.folder-front b {
+  font-size: 14px;
+  color: var(--color-ink);
+}
+
+.folder-file {
+  position: absolute;
+  z-index: 1;
+  bottom: calc(46px + var(--i) * 13px);
+  inset-inline: calc(26px - var(--i) * 7px);
+  height: 58px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  background: var(--color-raised);
+  box-shadow: 0 0 0 1px var(--color-line);
+  font: 500 11px/1.4 var(--font-mono);
+  color: var(--color-ink-soft);
+  z-index: calc(1 - var(--i));
+}
+
+.demo-search {
+  width: min(100%, 250px);
+  font-size: 14px;
+}
+
+.demo-query {
+  display: flex;
+  align-items: center;
+  height: 36px;
+  margin-bottom: 10px;
+  padding: 0 14px;
+  border-radius: var(--radius-pill);
+  background: var(--color-raised);
+  box-shadow: 0 0 0 1px var(--color-line);
+  font-weight: 500;
+}
+
+.demo-query i {
+  width: 1.5px;
+  height: 16px;
+  margin-inline-start: 1px;
+  background: var(--color-accent);
+}
+
+.demo-hit {
+  padding: 6px 14px;
+  border-radius: var(--radius-sm);
+  color: var(--color-ink-soft);
+  transition: opacity 180ms ease;
+}
+
+.demo-hit b {
+  color: var(--color-accent-text);
+}
+
+.demo-hit[data-out] {
+  opacity: 0.22;
+}
+
+.demo-race {
+  width: 100%;
+}
+
+.demo-race > div {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) 3.4em;
+  gap: 14px 14px;
+  align-items: center;
+  font-size: 13px;
+  color: var(--color-ink-soft);
+}
+
+.demo-race i {
+  height: 10px;
+  border-radius: var(--radius-pill);
+  background: var(--color-ink-faint);
+  transform-origin: 0 50%;
+}
+
+.demo-race i:nth-of-type(2) {
+  background: var(--color-accent);
+}
+
+.demo-race b {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-ink);
+}
+
+.demo-replay {
+  margin-top: 18px;
+  min-height: 32px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--color-accent-text);
+}
+
+.demo-math {
+  display: grid;
+  width: 100%;
+  height: 100%;
+  place-items: center;
+  cursor: pointer;
+}
+
+.demo-math > * {
+  grid-area: 1 / 1;
+  opacity: 0;
+  scale: 0.94;
+  filter: blur(6px);
+  transition:
+    opacity 260ms ease,
+    scale 320ms cubic-bezier(0.2, 0, 0, 1),
+    filter 260ms ease;
+}
+
+.demo-math > [data-show] {
+  opacity: 1;
+  scale: 1;
+  filter: none;
+}
+
+.demo-math code {
+  max-width: 100%;
+  font: 500 13px/1.7 var(--font-mono);
+  color: var(--color-ink-soft);
+  overflow-wrap: anywhere;
+}
+
+.demo-math math {
+  font-size: 30px;
+  color: var(--color-ink);
+}
+
+.demo-accents {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px;
+}
+
+.demo-accents button {
+  position: relative;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+}
+
+.demo-accents button::before {
+  content: "";
+  position: absolute;
+  inset: 8px;
+  border-radius: 50%;
+  background: var(--swatch);
+  transition: inset 200ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.demo-accents button:hover::before {
+  inset: 6px;
+}
+
+.demo-accents button[aria-pressed="true"]::before {
+  inset: 9px;
+  box-shadow:
+    0 0 0 3px var(--color-raised),
+    0 0 0 5px var(--swatch);
+}
+
+.demo-day {
+  position: relative;
+  width: 132px;
+  height: 150px;
+  perspective: 700px;
+}
+
+.demo-day::before {
+  content: "";
+  position: absolute;
+  inset: 8px 6px -6px;
+  border-radius: var(--radius-md);
+  background: var(--color-raised);
+  box-shadow: 0 0 0 1px var(--color-line);
+}
+
+.demo-leaf {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  border-radius: var(--radius-md);
+  border-top: 6px solid var(--color-accent);
+  background: var(--color-raised);
+  box-shadow: 0 0 0 1px var(--color-line);
+  transform-origin: 50% 0;
+}
+
+.demo-leaf b {
+  font-size: 54px;
+  font-weight: 650;
+  line-height: 1;
+  letter-spacing: -0.04em;
+}
+
+.demo-leaf small {
+  font-size: 12.5px;
+  color: var(--color-ink-faint);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .demo-folder[data-on] .folder-file {
+    animation: file-in 760ms cubic-bezier(0.3, 0, 0.1, 1) both;
+    animation-delay: calc(var(--i) * 170ms + 120ms);
+  }
+
+  .demo-query i {
+    animation: blink 1.1s steps(1) infinite;
+  }
+
+  .demo-race i {
+    transform: scaleX(0);
+  }
+
+  .demo-race [data-on] i {
+    animation: fill var(--time) linear forwards;
+  }
+
+  .demo-race b {
+    opacity: 0;
+  }
+
+  .demo-race [data-on] b {
+    animation: settle 200ms ease 0.87s forwards;
+  }
+
+  .demo-race [data-on] i:nth-of-type(2) + b {
+    animation-delay: 0.12s;
+  }
+
+  .demo-leaf {
+    animation: leaf 420ms cubic-bezier(0.2, 0, 0, 1);
+  }
+}
+
+@keyframes file-in {
+  from {
+    opacity: 0;
+    transform: translate(calc((var(--i) - 1) * 70px), -96px) rotate(calc((var(--i) - 1) * 14deg));
+  }
+  45% {
+    opacity: 1;
+  }
+}
+
+@keyframes blink {
+  50% {
+    opacity: 0;
+  }
+}
+
+@keyframes fill {
+  to {
+    transform: none;
+  }
+}
+
+@keyframes leaf {
+  from {
+    transform: rotateX(-78deg);
+    opacity: 0.2;
+  }
+}
+
+/* ---- The page as Markdown -------------------------------------------------- */
+.view-switch {
+  position: fixed;
+  z-index: 30;
+  bottom: calc(18px + env(safe-area-inset-bottom));
+  inset-inline: 0;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+  opacity: 0;
+  translate: 0 12px;
+  transition:
+    opacity 180ms ease,
+    translate 240ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.view-switch[data-shown] {
+  opacity: 1;
+  translate: none;
+}
+
+.view-switch[data-shown] .seg {
+  pointer-events: auto;
+}
+
+.view-switch .seg {
+  background: color-mix(in oklab, var(--color-raised) 92%, transparent);
+  border-radius: 10px;
+}
+
+.source-lines {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: line;
+  font: 400 14px/1.75 var(--font-mono);
+  color: var(--color-ink);
+}
+
+.source-lines li {
+  display: grid;
+  grid-template-columns: 4.2ch minmax(0, 1fr);
+  gap: 1.6ch;
+  padding-inline: 14px 20px;
+}
+
+.source-lines li::before {
+  counter-increment: line;
+  content: counter(line);
+  text-align: end;
+  color: var(--color-ink-faint);
+  opacity: 0.55;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.source-lines bdi {
+  overflow-wrap: anywhere;
+  max-width: 78ch;
+}
+
+.s-mark {
+  color: color-mix(in srgb, var(--color-ink) 42%, transparent);
+}
+
+.s-link {
+  color: var(--color-accent-text);
+}
+
+.s-key {
+  color: var(--color-accent-text);
+}
+
+.s-str,
+.s-code {
+  color: var(--color-ink-soft);
+}
+
+/* Down the page into its source, and back up out of it. */
+html[data-wipe]::view-transition-group(root) {
+  animation-duration: 620ms;
+}
+
+html[data-wipe]::view-transition-old(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+html[data-wipe]::view-transition-new(root) {
+  mix-blend-mode: normal;
+  animation: wipe-down 620ms cubic-bezier(0.6, 0, 0.1, 1);
+}
+
+html[data-wipe="read"]::view-transition-new(root) {
+  animation-name: wipe-up;
+}
+
+@keyframes wipe-down {
+  from {
+    clip-path: inset(0 0 100% 0);
+  }
+  to {
+    clip-path: inset(0);
+  }
+}
+
+@keyframes wipe-up {
+  from {
+    clip-path: inset(100% 0 0 0);
+  }
+  to {
+    clip-path: inset(0);
+  }
+}
+
+/* ---- Hidden things ---------------------------------------------------------- */
+.status-line {
+  position: fixed;
+  z-index: 60;
+  bottom: calc(70px + env(safe-area-inset-bottom));
+  inset-inline: 16px;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.status-line > span {
+  max-width: 100%;
+  padding: 9px 16px;
+  border-radius: var(--radius-sm);
+  font: 500 13px/1.5 var(--font-mono);
+  color: var(--color-ink);
+}
+
+.vim-line {
+  position: fixed;
+  z-index: 70;
+  inset-inline: 0;
+  bottom: 0;
+  padding: 12px 20px calc(12px + env(safe-area-inset-bottom));
+}
+
+.vim-line input {
+  flex: 1;
+  padding: 0 0 0 1px;
+  border: 0;
+  outline: none;
+  background: none;
+  font: inherit;
+  font-size: 16px;
+  color: var(--color-ink);
+  caret-color: var(--color-accent);
+}
+
+.shell {
+  position: fixed;
+  z-index: 90;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  padding: 28px;
+  background: #0b0a0e;
+  color: #d9d7e4;
+  font: 400 15px/1.8 var(--font-mono);
+  text-align: start;
+  cursor: default;
+}
+
+.shell i {
+  display: inline-block;
+  width: 0.6em;
+  height: 1.1em;
+  margin-inline-start: 0.4em;
+  vertical-align: text-bottom;
+  background: currentColor;
+}
+
+.loose-logo {
+  position: fixed;
+  z-index: 80;
+  top: 0;
+  left: 0;
+  cursor: grab;
+}
+
+.loose-logo img {
+  border-radius: 14px;
+}
+
+.rain {
+  position: fixed;
+  z-index: 85;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  font-family: var(--font-display);
+  color: color-mix(in srgb, var(--color-ink) 34%, transparent);
+}
+
+.rain span {
+  position: absolute;
+  top: 0;
+}
+
+.rain [data-accent] {
+  color: var(--color-accent);
+}
+
+.secrets-note {
+  width: 100%;
+  max-width: 400px;
+  align-self: flex-start;
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  box-shadow: 0 0 0 1px var(--color-line);
+}
+
+.secrets-note summary {
+  display: flex;
+  min-height: 48px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 0 18px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.secrets-note summary::-webkit-details-marker {
+  display: none;
+}
+
+.secrets-note ul {
+  margin: 0;
+  padding: 2px 18px 18px;
+  list-style: none;
+}
+
+.secrets-note li {
+  display: flex;
+  gap: 10px;
+  padding: 5px 0;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--color-ink-soft);
+}
+
+.secrets-note li i {
+  display: grid;
+  flex: none;
+  width: 17px;
+  height: 17px;
+  margin-top: 2px;
+  place-items: center;
+  border-radius: 5px;
+  box-shadow: inset 0 0 0 1.5px var(--color-line-strong);
+  color: var(--on-accent, #fff);
+}
+
+.secrets-note li[data-done] i {
+  background: var(--color-accent);
+  box-shadow: none;
+}
+
+.secrets-note li[data-done] {
+  color: var(--color-ink);
+}
+
+.secrets-note p {
+  margin: 0;
+  padding: 0 18px 18px;
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+/* The name at the foot of the page, held in brackets that let go a little. */
+.wordmark {
+  margin: 72px 0 0;
+  font-size: clamp(64px, 19.5vw, 268px);
+  font-weight: 650;
+  line-height: 0.9;
+  letter-spacing: -0.05em;
+  text-align: center;
+  color: color-mix(in srgb, var(--color-ink) 9%, transparent);
+  white-space: nowrap;
+}
+
+.wordmark span {
+  display: inline-block;
+  font-weight: 400;
+  transition: transform 520ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .wordmark:hover span:first-child {
+    transform: translateX(-0.1em);
+  }
+
+  .wordmark:hover span:last-child {
+    transform: translateX(0.1em);
+  }
+}
+
+/* ---- Sticky notes ------------------------------------------------------------
+   Paper, so the colours are paper's and stay the same in the dark: decoration,
+   never a control or a status. The words are always dark ink on them. */
+.sticky-note {
+  --paper: #ffe788;
+  position: relative;
+  width: 176px;
+  min-height: 160px;
+  padding: 34px 18px 22px;
+  background: var(--paper);
+  color: #2b2733;
+  font:
+    600 22px/1.2 "Caveat",
+    "Vazirmatn",
+    cursive;
+  box-shadow:
+    0 1px 1px rgb(24 20 48 / 0.12),
+    0 14px 22px -14px rgb(24 20 48 / 0.42);
+  /* The bottom corner is turned up; the flap below is its underside. */
+  clip-path: polygon(
+    -30% -30%,
+    130% -30%,
+    130% calc(100% - 22px),
+    100% calc(100% - 22px),
+    calc(100% - 22px) 100%,
+    calc(100% - 22px) 130%,
+    -30% 130%
+  );
+  transform: translate(var(--x, 0), var(--y, 0))
+    rotate(calc(var(--tilt, 0deg) + var(--swing, 0deg)));
+  transform-origin: 50% 12px;
+  cursor: grab;
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.sticky-note[data-paper="pink"] {
+  --paper: #ffc9d6;
+}
+
+.sticky-note[data-paper="mint"] {
+  --paper: #c4efcf;
+}
+
+.sticky-note[data-paper="blue"] {
+  --paper: #c6dfff;
+}
+
+/* Where the glue is, and the turned-up corner. */
+.sticky-note::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  height: 24px;
+  background: color-mix(in srgb, var(--paper) 91%, #2b2733);
+}
+
+.sticky-note::after {
+  content: "";
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 22px;
+  height: 22px;
+  background: color-mix(in srgb, var(--paper) 80%, #2b2733);
+  clip-path: polygon(0 0, 100% 0, 0 100%);
+}
+
+.sticky-note p {
+  margin: 0;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.sticky-note p[dir="rtl"],
+.sticky-note textarea[dir="rtl"] {
+  font-size: 17px;
+  line-height: 1.75;
+}
+
+.sticky-note[data-held] {
+  z-index: 40;
+  cursor: grabbing;
+  box-shadow:
+    0 2px 2px rgb(24 20 48 / 0.08),
+    0 34px 40px -18px rgb(24 20 48 / 0.45);
+}
+
+.sticky-note:focus-visible {
+  outline: none;
+}
+
+/* The clipped corner would cut an outline, so focus is drawn inside. */
+.sticky-note:focus-visible::before {
+  height: 100%;
+  background: none;
+  border: 2.5px solid #4a3cb4;
+  clip-path: polygon(0 0, 100% 0, 100% calc(100% - 22px), calc(100% - 22px) 100%, 0 100%);
+}
+
+.sticky-peel {
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  inset-inline-end: 0;
+  display: grid;
+  width: 32px;
+  height: 24px;
+  place-items: center;
+  color: #2b2733;
+  opacity: 0.45;
+  transition: opacity 140ms ease;
+}
+
+.sticky-peel::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 -10px -8px;
+}
+
+.sticky-peel:hover,
+.sticky-peel:focus-visible {
+  opacity: 1;
+}
+
+.sticky-under {
+  position: absolute;
+  inset: 0;
+  min-height: 0;
+  pointer-events: none;
+}
+
+.sticky-spot {
+  position: absolute;
+  z-index: 6;
+}
+
+/* Beside the content, over its margins and edges, never over its words. */
+.note-hero {
+  top: 38%;
+  right: -14px;
+}
+
+.note-wipe {
+  bottom: 74px;
+  right: 3%;
+}
+
+.note-features {
+  top: 104px;
+  left: 43.5%;
+}
+
+.note-bidi {
+  top: 84px;
+  left: 40%;
+}
+
+.note-graph {
+  top: 88px;
+  left: 39.5%;
+}
+
+.note-download {
+  bottom: 62px;
+  right: 8%;
+}
+
+/* Beside a heading there is room for paper only on a wide window. */
+@media (max-width: 1360px) {
+  .note-features,
+  .note-graph {
+    display: none;
+  }
+
+  /* This one lies in the page instead. */
+  .note-bidi {
+    position: relative;
+    inset: auto;
+    width: 176px;
+    margin: 0 0 32px 8px;
+  }
+}
+
+@media (max-width: 1100px) {
+  .note-wipe,
+  .note-download,
+  .note-hero {
+    display: none;
+  }
+}
+
+.own-notes {
+  position: absolute;
+  z-index: 20;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+}
+
+.sticky-own {
+  position: absolute;
+  width: 184px;
+}
+
+.sticky-own textarea {
+  display: block;
+  width: 100%;
+  min-height: 112px;
+  padding: 0;
+  border: 0;
+  outline: none;
+  resize: none;
+  background: none;
+  font: inherit;
+  color: inherit;
+  caret-color: #4a3cb4;
+}
+
+.sticky-own textarea::placeholder {
+  color: #2b2733;
+  opacity: 0.62;
+}
+
+.sticky-text p[data-task] {
+  display: flex;
+  gap: 8px;
+}
+
+.sticky-text input {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-top: 5px;
+  accent-color: #2b2733;
+}
+
+.sticky-text p:has(input:checked) span {
+  text-decoration: line-through;
+  opacity: 0.6;
+}
+
+.sticky-link {
+  text-decoration: underline dashed 1.5px;
+  text-underline-offset: 3px;
+}
+
+/* The pad to tear them from. */
+.note-pad {
+  position: fixed;
+  z-index: 30;
+  right: calc(22px + env(safe-area-inset-right));
+  bottom: calc(18px + env(safe-area-inset-bottom));
+  width: 48px;
+  height: 48px;
+  color: #2b2733;
+  opacity: 0;
+  visibility: hidden;
+  translate: 0 12px;
+  transition:
+    opacity 180ms ease,
+    visibility 180ms,
+    translate 240ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.note-pad[data-shown] {
+  opacity: 1;
+  visibility: visible;
+  translate: none;
+}
+
+.note-pad i,
+.note-pad span {
+  position: absolute;
+  inset: 0;
+  box-shadow: 0 1px 3px rgb(24 20 48 / 0.22);
+  transition: transform 220ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.note-pad i:first-child {
+  background: #c6dfff;
+  transform: rotate(7deg);
+}
+
+.note-pad i:nth-child(2) {
+  background: #ffc9d6;
+  transform: rotate(3deg);
+}
+
+.note-pad span {
+  display: grid;
+  place-items: center;
+  background: #ffe788;
+  font: 500 25px/1 var(--font-sans);
+}
+
+.note-pad:hover span {
+  transform: translateY(-4px) rotate(-4deg);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .sticky-spot .sticky-note:not(.sticky-under) {
+    opacity: 0;
+  }
+
+  .sticky-note[data-stuck]:not([data-leaving]) {
+    animation: stick 380ms cubic-bezier(0.3, 1.5, 0.5, 1) 180ms both;
+  }
+
+  .sticky-spot .sticky-note[data-stuck],
+  .sticky-spot .sticky-note[data-leaving] {
+    opacity: 1;
+  }
+
+  .sticky-own[data-stuck]:not([data-leaving]) {
+    animation-delay: 0ms;
+  }
+
+  .sticky-note:not([data-held]) {
+    transition: box-shadow 220ms ease;
+  }
+}
+
+.sticky-note[data-leaving] {
+  pointer-events: none;
+  animation: peel-off 620ms cubic-bezier(0.5, 0, 0.8, 0.5) forwards;
+}
+
+/* `scale`, `rotate` and `translate`, so where it lies stays in `transform`. */
+@keyframes stick {
+  from {
+    opacity: 0;
+    scale: 1.28;
+    rotate: 9deg;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes peel-off {
+  25% {
+    translate: 8px -14px;
+    rotate: 6deg;
+  }
+  to {
+    opacity: 0;
+    translate: 46px 250px;
+    rotate: 34deg;
+  }
+}
+
+/* ---- A link to a page nobody has written ----------------------------------- */
+.missing-link {
+  color: #b45309;
+  text-decoration: underline dashed 0.03em;
+  text-underline-offset: 0.14em;
+}
+
+[data-theme="dark"] .missing-link {
+  color: #fbbf24;
+}
+
+.missing-note {
+  display: block;
+  width: 100%;
+  max-width: 44rem;
+  min-height: 220px;
+  margin-top: 28px;
+  padding: 22px 26px;
+  border: 0;
+  outline: none;
+  resize: vertical;
+  font: 400 16px/1.7 var(--font-mono);
+  color: var(--color-ink);
+}
+
+.missing-note:focus-visible {
+  box-shadow: 0 0 0 2px var(--color-accent);
+}
+
+/* On paper: the note, and only the note. */
+.paper {
+  display: none;
+}
+
+@media print {
+  body > *:not(.paper) {
+    display: none !important;
+  }
+
+  .paper {
+    display: block;
+    margin: 0;
+    white-space: pre-wrap;
+    font: 10.5pt/1.6 var(--font-mono);
+    color: #000;
+  }
+
+  body {
+    background: #fff;
+  }
 }

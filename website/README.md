@@ -50,6 +50,12 @@ If Dokploy’s build context is the **repo root** instead, set:
 
 …and change the Dockerfile `COPY` paths to `website/…`, or keep the base directory as `website` (preferred).
 
+## The page is a note
+
+- `src/lib/siteMarkdown.ts` writes the home page as Markdown. The Source/Read switch shows it, and it is what prints.
+- `src/lib/secrets.ts` lists what is hidden on the page; `src/components/Secrets.tsx` holds most of it.
+- `src/lib/bidi.js` is a copy of the app's `src/utils/bidi.js`. Copy it again after changing the original; an app test fails if the two differ.
+
 ## Pages
 
 The site is a small client-rendered app with its own history router — no
