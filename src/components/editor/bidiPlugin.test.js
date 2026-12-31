@@ -1,6 +1,7 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
+import { forceParsing } from "@codemirror/language";
 import { createExtensions } from "./extensions";
 
 const views = [];
@@ -20,6 +21,8 @@ function createTestView(doc, options = {}) {
     parent: host,
   });
   views.push({ view, host });
+  // The parser works against the clock, and a busy machine leaves it halfway.
+  forceParsing(view, doc.length, 1e9);
   return view;
 }
 

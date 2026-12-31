@@ -588,6 +588,8 @@ describe("a long session", () => {
       });
       expected.set("/v/Win.md", "line one\r\nline two\r\nline three\r\n");
       expect(Object.fromEntries(disk)).toEqual(Object.fromEntries(expected));
-    }
+    },
+    // A session cut off by the clock goes on typing into the next one.
+    60_000
   );
 });
