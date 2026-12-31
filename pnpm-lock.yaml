@@ -62,6 +62,9 @@ importers:
       '@tauri-apps/plugin-updater':
         specifier: ~2.10.1
         version: 2.10.1
+      dompurify:
+        specifier: ^3.5.2
+        version: 3.5.2
       fuse.js:
         specifier: ^7.1.0
         version: 7.3.0
@@ -80,9 +83,6 @@ importers:
       marked-footnote:
         specifier: ^1.4.0
         version: 1.4.0(marked@9.1.6)
-      marked-katex-extension:
-        specifier: ^5.1.6
-        version: 5.1.8(katex@0.16.45)(marked@9.1.6)
       mermaid:
         specifier: ^11.12.2
         version: 11.14.0
@@ -1665,8 +1665,8 @@ packages:
   dom-accessibility-api@0.6.3:
     resolution: {integrity: sha512-7ZgogeTnjuHbo+ct10G9Ffp0mif17idi0IyWNVA/wcwcm7NPOD/WEHVP3n7n3MhXqxoIYm8d6MuZohYWIZ4T3w==}
 
-  dompurify@3.4.2:
-    resolution: {integrity: sha512-lHeS9SA/IKeIFFyYciHBr2n0v1VMPlSj843HdLOwjb2OxNwdq9Xykxqhk+FE42MzAdHvInbAolSE4mhahPpjXA==}
+  dompurify@3.5.2:
+    resolution: {integrity: sha512-RvrJuC66vrhoj+qX7KJCM8b4831WYkav0NakRZhnAT283CIBYTfl87wAkqO6r9OPKJDoaNcMexNQRIDW94azOg==}
 
   dunder-proto@1.0.1:
     resolution: {integrity: sha512-KIN/nDJBQRcXw0MLVhZE9iQHmG68qAVIBg9CqmUYjmQIhgij9U5MFvrqkUL5FbtyyzZuOeOt0zdeRe4UY7ct+A==}
@@ -2387,12 +2387,6 @@ packages:
     resolution: {integrity: sha512-fZTxAhI1TcLEs5UOjCfYfTHpyKGaWQevbxaGTEA68B51l7i87SctPFtHETYqPkEN0ka5opvy4Dy1l/yXVC+hmg==}
     peerDependencies:
       marked: '>=7.0.0'
-
-  marked-katex-extension@5.1.8:
-    resolution: {integrity: sha512-TsV9OCHHDjVBf4IH0RSjLs4Eqsjj8HGfmVCKlimrS391EtBBxzXj2gBYdF9tY7f7oXu9tb1kHV86ExJsG3iMhw==}
-    peerDependencies:
-      katex: '>=0.16 <0.17'
-      marked: '>=4 <19'
 
   marked@16.4.2:
     resolution: {integrity: sha512-TI3V8YYWvkVf3KJe1dRkpnjs68JUPyEa5vjKrp1XEEJUAOaQc+Qj+L1qWbPd0SJuAdQkFU0h73sXXqwDYxsiDA==}
@@ -4708,7 +4702,7 @@ snapshots:
 
   dom-accessibility-api@0.6.3: {}
 
-  dompurify@3.4.2:
+  dompurify@3.5.2:
     optionalDependencies:
       '@types/trusted-types': 2.0.7
 
@@ -5572,11 +5566,6 @@ snapshots:
     dependencies:
       marked: 9.1.6
 
-  marked-katex-extension@5.1.8(katex@0.16.45)(marked@9.1.6):
-    dependencies:
-      katex: 0.16.45
-      marked: 9.1.6
-
   marked@16.4.2: {}
 
   marked@9.1.6: {}
@@ -5603,7 +5592,7 @@ snapshots:
       d3-sankey: 0.12.3
       dagre-d3-es: 7.0.14
       dayjs: 1.11.20
-      dompurify: 3.4.2
+      dompurify: 3.5.2
       katex: 0.16.45
       khroma: 2.1.0
       lodash-es: 4.18.1

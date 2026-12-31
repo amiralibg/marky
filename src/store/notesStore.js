@@ -1,3 +1,4 @@
+import { noteRenamed } from "../utils/noteIdentity";
 import { create } from "zustand";
 import { persist, createJSONStorage } from "zustand/middleware";
 import {
@@ -124,6 +125,7 @@ export const buildHtmlDocumentTemplate = (title) => {
 
 const stripCodeBlocks = (content) => {
   if (!content) return "";
+  if (!/[`%]/.test(content)) return content;
   // Remove fenced code blocks, inline code, and Obsidian %%comments%%
   let stripped = content.replace(/```[\s\S]*?```/g, "");
   stripped = stripped.replace(/`[^`\n]+`/g, "");
@@ -137,7 +139,7 @@ const INLINE_TAG_EXTRACT_RE = /(?:^|[\s([{،؛:])#([\p{L}\p{N}_/-]*\p{L}[\p{L}\p
 // Extract hashtags from markdown content
 const extractTags = (content) => {
   if (!content) return [];
-  const cleanContent = stripCodeBlocks(content);
+  const cleanContent = content.includes("#") ? stripCodeBlocks(content) : "";
   const tags = new Set();
   INLINE_TAG_EXTRACT_RE.lastIndex = 0;
   let match;
@@ -221,7 +223,7 @@ const buildNoteLinkKey = (name) => {
 };
 
 const extractWikiLinks = (content) => {
-  if (!content) return [];
+  if (!content || !content.includes("[[")) return [];
 
   const cleanContent = stripCodeBlocks(content);
   // Skip `![[...]]` embeds so embedded images/files are never counted as broken wikilinks.
@@ -338,6 +340,80 @@ const registerIndexKey = (index, key, kind, item, overwrite = false) => {
   index.set(key, entry);
 };
 
+/** Every key a wiki link can reach `item` by, its own name first. */
+const linkKeysOf = (item, normalizedRoot) => {
+  const bareKey = item.linkKey || buildNoteLinkKey(item.name);
+  const keys = [bareKey];
+  if (!item.filePath) return keys;
+  const normFile = normalizePath(item.filePath);
+  let rel = normFile;
+  if (normalizedRoot && normFile.toLowerCase().startsWith(`${normalizedRoot}/`)) {
+    rel = normFile.slice(normalizedRoot.length + 1);
+  }
+  // Relative vault path & suffix subpaths (`sub/note` for `a/b/sub/note`),
+  // which is how Obsidian writes `[[Folder/Sub/Note]]`.
+  const relNoExt = stripExtension(rel).toLowerCase();
+  if (relNoExt && relNoExt !== bareKey) {
+    keys.push(relNoExt);
+    const parts = relNoExt.split("/");
+    for (let s = 1; s < parts.length - 1; s++) keys.push(parts.slice(s).join("/"));
+  }
+  return keys;
+};
+
+const sameJson = (a, b) => a === b || JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+
+/**
+ * Carry the index over to `nextItems`, where `next` stands in for `previous`
+ * and says the same things about itself: only its text is new.
+ *
+ * Every pause in typing puts a new `items` array in the store. Rebuilding an
+ * index of the whole vault for it, backlinks and all, was most of what a pause
+ * cost in a large vault. When the note's name, place, links and aliases are
+ * unchanged the index is too, except for the object standing for that note.
+ */
+const carryVaultIndexes = (items, nextItems, previous, next) => {
+  const cached = vaultIndexCache.get(items);
+  if (!cached || !previous || !next) return;
+  if (
+    previous.id !== next.id ||
+    previous.type !== next.type ||
+    previous.name !== next.name ||
+    previous.linkKey !== next.linkKey ||
+    previous.filePath !== next.filePath ||
+    previous.parentId !== next.parentId ||
+    previous.order !== next.order ||
+    !Array.isArray(previous.links) ||
+    !sameJson(previous.links, next.links) ||
+    !sameJson(previous.properties?.aliases, next.properties?.aliases)
+  ) {
+    return;
+  }
+
+  const { indexes, rootFolderPath } = cached;
+  const swap = (list) => {
+    const at = list ? list.indexOf(previous) : -1;
+    if (at !== -1) list[at] = next;
+  };
+  indexes.itemById.set(next.id, next);
+  swap(indexes.childrenByParentId.get(next.parentId ?? null));
+
+  const normalizedRoot = rootFolderPath ? normalizePath(rootFolderPath).toLowerCase() : "";
+  const kind = documentKindOf(next) === "html" ? "html" : "markdown";
+  const aliases = Array.isArray(next.properties?.aliases) ? next.properties.aliases : [];
+  for (const key of [...linkKeysOf(next, normalizedRoot), ...aliases.map(buildNoteLinkKey)]) {
+    const entry = indexes.linkIndex.get(key);
+    if (entry?.[kind] === previous) entry[kind] = next;
+  }
+  for (const link of next.links) {
+    const target = resolveLink(indexes.linkIndex, link);
+    if (target) swap(indexes.backlinksById.get(target.id));
+  }
+  // The old array is on its way out; two arrays must not share one index.
+  vaultIndexCache.delete(items);
+  vaultIndexCache.set(nextItems, cached);
+};
+
 /**
  * Memoized O(N) vault index built ONCE per `items` array reference.
  * Gives O(1) lookups for:
@@ -381,27 +457,8 @@ export const getVaultIndexes = (items, rootFolderPath = null) => {
     if (item.type !== "note") continue;
     const kind = documentKindOf(item) === "html" ? "html" : "markdown";
 
-    // 1. Bare note name key
-    const bareKey = item.linkKey || buildNoteLinkKey(item.name);
-    registerIndexKey(linkIndex, bareKey, kind, item);
-
-    // 2. Relative vault path & suffix subpaths (supports Obsidian `[[Folder/Sub/Note]]`)
-    if (item.filePath) {
-      const normFile = normalizePath(item.filePath);
-      const normLower = normFile.toLowerCase();
-      let rel = normFile;
-      if (normalizedRoot && normLower.startsWith(`${normalizedRoot}/`)) {
-        rel = normFile.slice(normalizedRoot.length + 1);
-      }
-      const relNoExt = stripExtension(rel).toLowerCase();
-      if (relNoExt && relNoExt !== bareKey) {
-        registerIndexKey(linkIndex, relNoExt, kind, item);
-        // Also index suffix subpaths (`sub/note` for `a/b/sub/note`)
-        const parts = relNoExt.split("/");
-        for (let s = 1; s < parts.length - 1; s++) {
-          registerIndexKey(linkIndex, parts.slice(s).join("/"), kind, item);
-        }
-      }
+    for (const key of linkKeysOf(item, normalizedRoot)) {
+      registerIndexKey(linkIndex, key, kind, item);
     }
   }
 
@@ -441,8 +498,9 @@ export const getVaultIndexes = (items, rootFolderPath = null) => {
       list.push(item);
     }
   }
+  const collator = new Intl.Collator();
   for (const [id, list] of backlinksById.entries()) {
-    list.sort((a, b) => a.name.localeCompare(b.name));
+    list.sort((a, b) => collator.compare(a.name, b.name));
     backlinkCountById.set(id, list.length);
   }
 
@@ -532,7 +590,7 @@ const reserveUniqueName = (baseName, reservedNames) => {
 const pendingWriteTimers = new Map();
 const pendingMetadataTimers = new Map();
 
-const scheduleMetadataUpdate = (noteId, content) => {
+const scheduleMetadataUpdate = (noteId) => {
   const existing = pendingMetadataTimers.get(noteId);
   if (existing) {
     clearTimeout(existing);
@@ -541,7 +599,7 @@ const scheduleMetadataUpdate = (noteId, content) => {
   const timer = setTimeout(() => {
     try {
       const state = useNotesStore.getState();
-      state.updateNoteMetadata(noteId, content);
+      state.updateNoteMetadata(noteId);
     } catch (error) {
       console.error("Failed to update note metadata:", error);
     } finally {
@@ -712,6 +770,93 @@ const scheduleAutoSave = (noteId, filePath) => {
   pendingWriteTimers.set(key, timer);
 };
 
+/**
+ * Write whatever is unsaved in these notes and in the notes inside these
+ * folders, before something reads them back from disk. A failed write throws,
+ * which stops the rename or move that asked, with nothing lost.
+ */
+const settleUnsaved = async (ids) => {
+  drainPendingEditorEdits();
+  const { items, dirtyNoteIds, saveNoteToDisk } = useNotesStore.getState();
+  const dirty = new Set(dirtyNoteIds);
+  for (const id of new Set(ids)) {
+    const item = items.find((entry) => entry.id === id);
+    if (!item?.filePath) continue;
+    const folder = item.type === "folder" ? `${normalizePath(item.filePath)}/` : null;
+    for (const note of items) {
+      if (note.type !== "note" || !note.filePath || !dirty.has(note.id)) continue;
+      if (note.id === id || (folder && normalizePath(note.filePath).startsWith(folder))) {
+        await saveNoteToDisk(note.id, { forceSnapshot: true });
+      }
+    }
+  }
+};
+
+// ── Notes on the move ─────────────────────────────────────────────
+// A note's id is its path, so for a moment during a rename there are people
+// holding the old id: the editor, a timer, a save. These keep them on the note.
+
+/** Old id → new id, for whoever still asks by the old one. */
+const movedIds = new Map();
+/** Renames and moves the disk is busy with, by the id the note had. */
+const movesInFlight = new Map();
+/** Counts paths made and changed, so a scan can tell one was under it. */
+let pathEpoch = 0;
+
+const currentIdOf = (noteId) => {
+  const { items } = useNotesStore.getState();
+  let id = noteId;
+  for (let hops = 0; hops < 10; hops++) {
+    if (items.some((item) => item.id === id)) return id;
+    if (!movedIds.has(id)) break;
+    id = movedIds.get(id);
+  }
+  return noteId;
+};
+
+/** An id that is a note again leads nowhere else, whoever had it before. */
+const idsInUse = (items) => {
+  for (const item of items) movedIds.delete(item.id);
+};
+
+/**
+ * Move a note's file and, the moment the disk answers, the note itself. No scan
+ * stands in between: a letter typed during one used to go to the old path.
+ */
+const relocateNote = async (noteId, work, changes) => {
+  // Until no write runs: one that began as the last one settled would land
+  // after the move and leave a copy of the note at the old path.
+  for (;;) {
+    await settleUnsaved([noteId]);
+    const note = useNotesStore.getState().items.find((item) => item.id === noteId);
+    const save = inFlightSaves.get(normalizePath(note?.filePath));
+    if (!save) break;
+    await save.promise.catch(() => {});
+  }
+  const task = (async () => {
+    const newPath = await work();
+    drainPendingEditorEdits();
+    useNotesStore.getState().updateNotePath(noteId, newPath, changes(newPath));
+    return newPath;
+  })();
+  movesInFlight.set(noteId, task);
+  try {
+    return await task;
+  } finally {
+    movesInFlight.delete(noteId);
+  }
+};
+
+// ── Writes a scan may have missed ─────────────────────────────────
+// A scan answers with files as they were when it read them. A save that ends
+// while it runs is newer than what it brings back.
+let writeCount = 0;
+const lastWrites = new Map();
+const noteWritten = (filePath) => {
+  writeCount += 1;
+  lastWrites.set(normalizePath(filePath), writeCount);
+};
+
 const cancelAllPendingMetadataUpdates = () => {
   pendingMetadataTimers.forEach((timer) => {
     clearTimeout(timer);
@@ -720,22 +865,22 @@ const cancelAllPendingMetadataUpdates = () => {
 };
 
 /**
- * Notes whose bytes on disk cannot have changed since we last read them, keyed
- * by normalized path.
+ * The notes we hold text for, keyed by normalized path.
  *
  * The workspace refresh runs on *every* watcher event — including the ones
  * Marky's own saves produce — and it used to re-read every file in the vault
  * each time. Comparing the scan's `modified`/`size` against what we already
  * hold turns that into reading only what actually changed.
  *
- * A file is only reused when both stats match and are non-zero: a `0` means the
- * platform gave us no metadata, and the safe reading of "unknown" is "re-read".
+ * Whether a file is reused is decided where the scan is asked for, by the stats
+ * sent along (`buildKnownFiles`). Once an entry says "as you have it", what we
+ * have is the answer, stats or no stats: anything else would empty the note.
  */
 const buildReusableContentMap = (previousItems = []) => {
   const map = new Map();
   for (const item of previousItems) {
     if (item.type !== "note" || !item.normalizedPath) continue;
-    if (item.content == null || !item.modified || !item.size) continue;
+    if (item.content == null) continue;
     map.set(item.normalizedPath, item);
   }
   return map;
@@ -779,10 +924,16 @@ const buildItemsFromFolderData = async (
 
   const pathToId = new Map([[normalizedRoot, rootId]]);
 
-  const sortedEntries = [...files].sort((a, b) => {
-    if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
-    return a.path.toLowerCase().localeCompare(b.path.toLowerCase());
-  });
+  // One collator for the whole sort: `localeCompare` sets one up per call,
+  // which on a few thousand paths takes longer than the sort does.
+  const collator = new Intl.Collator();
+  const sortedEntries = files
+    .map((entry) => ({ entry, key: entry.path.toLowerCase() }))
+    .sort((a, b) => {
+      if (a.entry.is_dir !== b.entry.is_dir) return a.entry.is_dir ? -1 : 1;
+      return collator.compare(a.key, b.key);
+    })
+    .map(({ entry }) => entry);
 
   // Contents arrive with the walk, in the same payload. An entry whose
   // `content` is null was unchanged since we last read it, so the cached copy
@@ -792,7 +943,6 @@ const buildItemsFromFolderData = async (
   const noteContentMap = new Map();
   const noteEntries = sortedEntries.filter((entry) => !entry.is_dir);
   const total = noteEntries.length;
-  let loaded = 0;
 
   for (const entry of noteEntries) {
     if (entry.content != null) {
@@ -801,11 +951,10 @@ const buildItemsFromFolderData = async (
       const cached = reusable.get(normalizePath(entry.path));
       noteContentMap.set(entry.path, cached ? cached.content : "");
     }
-    loaded++;
-    if (onProgress && (loaded === total || loaded % 50 === 0)) {
-      onProgress({ current: loaded, total, phase: "Loading notes" });
-    }
   }
+  // Once, not per batch: nothing can paint while this runs, and every report
+  // is a store update that saves the vault's outline again.
+  if (total > 0) onProgress?.({ current: total, total, phase: "Loading notes" });
 
   sortedEntries.forEach((entry) => {
     const normalizedEntry = normalizePath(entry.path);
@@ -830,6 +979,10 @@ const buildItemsFromFolderData = async (
       const cached = reusable.get(normalizedEntry);
       const noteContent = noteContentMap.get(entry.path) || "";
       const isUnchanged = entry.content == null && cached && cached.content != null;
+      // Stats vouch for a text. Ours, kept over a file with other stats, is not
+      // what they were taken from, and zeros have the next scan read the file.
+      const isOther =
+        isUnchanged && (cached.modified !== entry.modified || cached.size !== entry.size);
       items.push({
         id: noteId,
         name: stripExtension(entry.name),
@@ -851,8 +1004,8 @@ const buildItemsFromFolderData = async (
         tags: isUnchanged && cached.tags ? cached.tags : undefined,
         properties: isUnchanged && cached.properties ? cached.properties : undefined,
         // Carried so the next refresh can tell whether this file changed.
-        modified: entry.modified,
-        size: entry.size,
+        modified: isOther ? 0 : entry.modified,
+        size: isOther ? 0 : entry.size,
       });
     }
   });
@@ -930,6 +1083,7 @@ const useNotesStore = create(
         );
         const preservedIds = new Set(preservedItems.map((item) => item.id));
         const combinedItems = [...fsItems, ...preservedItems].map(ensureNoteMetadata);
+        idsInUse(combinedItems);
         set((current) => ({
           rootFolderPath: folderData.folderPath,
           rootFolderId: rootId,
@@ -973,8 +1127,7 @@ const useNotesStore = create(
 
       refreshRootFromDisk: async (options = {}) => {
         const { focusPath, ensureExpandedPath, silent = false } = options;
-        const state = get();
-        const { rootFolderPath } = state;
+        const { rootFolderPath } = get();
         if (!rootFolderPath) return [];
 
         // `silent` keeps the tree mounted (no loading spinner) so the sidebar
@@ -984,15 +1137,42 @@ const useNotesStore = create(
           // Drafts must be in memory before the item map below reads them
           // synchronously; a no-op once hydrated.
           await ensureDraftsHydrated();
-          const files = await readWorkspaceFiles(
-            rootFolderPath,
-            getIgnorePatterns(),
-            buildKnownFiles(state.items)
-          );
+          let files;
+          let epoch;
+          let writesBefore;
+          do {
+            // A rename under a scan leaves it with a file that is not there any
+            // more, so it is asked again.
+            epoch = pathEpoch;
+            writesBefore = writeCount;
+            files = await readWorkspaceFiles(
+              rootFolderPath,
+              getIgnorePatterns(),
+              buildKnownFiles(get().items)
+            );
+            // A move the disk has made and the store has not: the note is still
+            // under its old id, and its unsaved letters with it.
+            while (movesInFlight.size > 0) {
+              await Promise.allSettled(movesInFlight.values());
+            }
+          } while (epoch !== pathEpoch);
+
+          // The store as it is now. The scan took time, and people type.
+          const state = get();
+          if (state.rootFolderPath !== rootFolderPath) return state.items;
           const folderData = {
             folderPath: rootFolderPath,
             folderName: folderNameFromPath(rootFolderPath),
-            files,
+            // A file saved while the scan ran: what we wrote is newer than what
+            // it read, and `null` means "as we have it".
+            files: files.map((entry) => {
+              const path = normalizePath(entry.path);
+              const isNewer =
+                entry.content != null &&
+                lastWrites.get(path) > writesBefore &&
+                state.items.some((item) => item.normalizedPath === path && item.content != null);
+              return isNewer ? { ...entry, content: null } : entry;
+            }),
           };
           const previousItems = state.items;
           const { items: fsItems, rootId } = await buildItemsFromFolderData(
@@ -1120,6 +1300,7 @@ const useNotesStore = create(
             currentNoteId = null;
           }
 
+          idsInUse(combinedItems);
           set({
             items: combinedItems,
             rootFolderId: rootId,
@@ -1228,6 +1409,7 @@ const useNotesStore = create(
 
           try {
             newPath = await createMarkdownFileOnDisk(parentPath, fileName, initialContent);
+            pathEpoch += 1;
             break;
           } catch (error) {
             lastError = error;
@@ -1349,6 +1531,7 @@ const useNotesStore = create(
               `${baseName}.html`,
               buildHtmlDocumentTemplate(baseName)
             );
+            pathEpoch += 1;
           } catch (error) {
             lastError = error;
             if (error?.message && /exists/i.test(error.message)) {
@@ -1451,8 +1634,10 @@ const useNotesStore = create(
         return noteId;
       },
 
-      updateNote: (noteId, content) => {
+      updateNote: (askedId, content) => {
+        const noteId = currentIdOf(askedId);
         // PERFORMANCE: Update content immediately WITHOUT expensive metadata extraction
+        if (!get().items.some((item) => item.id === noteId && item.type === "note")) return;
         set((current) => {
           // Mark note as dirty (has unsaved changes)
           const dirtyNoteIds = current.dirtyNoteIds.includes(noteId)
@@ -1467,14 +1652,14 @@ const useNotesStore = create(
                 }
               : item
           );
-          const nextNote = nextItems.find((item) => item.id === noteId && item.type === "note");
+          const at = current.items.findIndex((item) => item.id === noteId && item.type === "note");
+          const nextNote = nextItems[at];
+          carryVaultIndexes(current.items, nextItems, current.items[at], nextNote);
           if (nextNote?.filePath) {
             setDraftCacheEntry(nextNote.filePath, content, nextNote.updatedAt);
             // Queued from inside `set` so the scheduler always sees the content
             // it is about to write already in the store.
             scheduleAutoSave(noteId, nextNote.filePath);
-          } else if (nextNote) {
-            materializeScratchNote(noteId);
           }
 
           return {
@@ -1483,22 +1668,27 @@ const useNotesStore = create(
           };
         });
 
+        // After the text is in the store: this asks whether there is anything to
+        // keep yet, and used to look a moment too early.
+        const written = get().items.find((item) => item.id === noteId);
+        if (written && !written.filePath) materializeScratchNote(noteId);
+
         // Debounce expensive metadata extraction (tags, links)
-        scheduleMetadataUpdate(noteId, content);
+        scheduleMetadataUpdate(noteId);
       },
 
-      updateNoteMetadata: (noteId, content) => {
+      // Reads the note as it is now. This runs a second after typing stops, and
+      // the text may have changed on disk in the meantime.
+      updateNoteMetadata: (noteId) => {
         // This does the expensive regex operations, called after typing stops
-        set((current) => ({
-          items: current.items.map((item) =>
-            item.id === noteId && item.type === "note"
-              ? recalculateNoteMetadata({
-                  ...item,
-                  content,
-                })
-              : item
-          ),
-        }));
+        set((current) => {
+          const at = current.items.findIndex((item) => item.id === noteId && item.type === "note");
+          if (at === -1) return {};
+          const items = current.items.slice();
+          items[at] = recalculateNoteMetadata(items[at]);
+          carryVaultIndexes(current.items, items, current.items[at], items[at]);
+          return { items };
+        });
       },
 
       /**
@@ -1508,9 +1698,15 @@ const useNotesStore = create(
        * for the same file joins it rather than racing it, which matters once
        * the idle timer, a tab switch and a window close can all fire at once.
        */
-      saveNoteToDisk: async (noteId, { forceSnapshot = false } = {}) => {
-        const state = get();
-        const note = state.items.find((item) => item.id === noteId && item.type === "note");
+      saveNoteToDisk: async (askedId, { forceSnapshot = false } = {}) => {
+        // Not while its file is changing places: the write would bring the old
+        // one back.
+        let noteId = currentIdOf(askedId);
+        while (movesInFlight.has(noteId)) {
+          await movesInFlight.get(noteId).catch(() => {});
+          noteId = currentIdOf(askedId);
+        }
+        const note = get().items.find((item) => item.id === noteId && item.type === "note");
 
         if (!note?.filePath) {
           throw new Error("Cannot save: note has no file path");
@@ -1521,16 +1717,41 @@ const useNotesStore = create(
 
         const key = normalizePath(note.filePath);
         const existing = inFlightSaves.get(key);
-        if (existing) return existing;
+        if (existing) {
+          await existing.promise;
+          // The write under way carried the text it started with. Anything
+          // typed since still has to be written, even if the note was closed
+          // while we waited.
+          const still = get().items.find((item) => item.id === currentIdOf(noteId));
+          if (still) {
+            if (!get().dirtyNoteIds.includes(still.id)) return true;
+            return get().saveNoteToDisk(still.id, { forceSnapshot });
+          }
+          if (note.content !== existing.content) {
+            await writeMarkdownFileOnDisk(note.filePath, note.content);
+            addNoteHistorySnapshot(note.filePath, note.content, { force: forceSnapshot });
+            removeDraftCacheEntry(note.filePath);
+          }
+          return true;
+        }
 
         const pending = (async () => {
           try {
             await writeMarkdownFileOnDisk(note.filePath, note.content);
+            noteWritten(note.filePath);
 
             // Record history snapshot before clearing dirty state. Throttled
             // inside, except at the boundaries that are worth a snapshot on
             // their own: leaving the note, closing it, an explicit save.
             addNoteHistorySnapshot(note.filePath, note.content, { force: forceSnapshot });
+
+            // Typed on while the file was being written: what is on disk is not
+            // the note any more, so it stays unsaved and keeps its draft.
+            const latest = get().items.find((item) => item.id === noteId);
+            if (latest && latest.content !== note.content) {
+              set({ saveError: null, lastSavedAt: new Date().toISOString() });
+              return true;
+            }
 
             // Clear dirty state for this note
             set((current) => ({
@@ -1556,7 +1777,7 @@ const useNotesStore = create(
           }
         })();
 
-        inFlightSaves.set(key, pending);
+        inFlightSaves.set(key, { promise: pending, content: note.content });
         return pending;
       },
 
@@ -1568,8 +1789,9 @@ const useNotesStore = create(
        * Used on the ways out of a note — switching tabs, closing one, leaving
        * the window, quitting — so the file on disk is never behind the editor.
        */
-      flushNoteSave: async (noteId) => {
+      flushNoteSave: async (askedId) => {
         drainPendingEditorEdits();
+        const noteId = currentIdOf(askedId);
         const state = get();
         if (!noteId || !state.dirtyNoteIds.includes(noteId)) return false;
         const note = state.items.find((item) => item.id === noteId && item.type === "note");
@@ -1599,22 +1821,30 @@ const useNotesStore = create(
 
       clearSaveError: () => set({ saveError: null }),
 
-      updateNotePath: (noteId, filePath) => {
+      updateNotePath: (noteId, filePath, changes = {}) => {
         const normalized = normalizePath(filePath);
         const replacementId = buildId("note", filePath);
         const state = get();
         const existing = state.items.find((item) => item.id === noteId && item.type === "note");
-        if (existing?.filePath) {
+        if (existing?.filePath && normalizePath(existing.filePath) !== normalized) {
           cancelPendingNoteWrite(existing.filePath);
           moveDraftCacheEntry(existing.filePath, filePath);
           moveNoteHistory(existing.filePath, filePath);
         }
 
+        if (state.currentNoteId === noteId) noteRenamed(noteId, replacementId);
+        if (replacementId !== noteId) {
+          movedIds.delete(replacementId);
+          movedIds.set(noteId, replacementId);
+        }
+        pathEpoch += 1;
         set((state) => {
           const items = state.items.map((item) =>
             item.id === noteId && item.type === "note"
               ? ensureNoteMetadata({
                   ...item,
+                  ...changes,
+                  ...(changes.name ? { linkKey: buildNoteLinkKey(changes.name) } : {}),
                   id: replacementId,
                   filePath,
                   normalizedPath: normalized,
@@ -1643,8 +1873,19 @@ const useNotesStore = create(
             new Set(state.dirtyNoteIds.map((id) => (id === noteId ? replacementId : id)))
           );
 
-          return { items, currentNoteId, openNoteIds, recoveredDrafts, dirtyNoteIds };
+          const pinnedNotes = state.pinnedNotes.map((id) => (id === noteId ? replacementId : id));
+
+          return {
+            items,
+            currentNoteId,
+            openNoteIds,
+            pinnedNotes,
+            recoveredDrafts,
+            dirtyNoteIds,
+          };
         });
+        // Its write was cancelled under the old name.
+        if (get().dirtyNoteIds.includes(replacementId)) scheduleAutoSave(replacementId, filePath);
       },
 
       renameItem: async (itemId, newName) => {
@@ -1682,9 +1923,24 @@ const useNotesStore = create(
           const shouldRewriteLinks =
             useSettingsStore.getState().autoUpdateLinksOnRename !== false &&
             buildNoteLinkKey(oldNoteName) !== buildNoteLinkKey(newNoteName);
+          // The vault is read back from disk after the rename, so whatever has
+          // not been written by then is gone: this note's edits, and those of
+          // every note whose links are about to be rewritten.
+          // Their links are about to be rewritten, on disk.
+          if (shouldRewriteLinks) {
+            await settleUnsaved(
+              get()
+                .getBacklinks(itemId)
+                .map((note) => note.id)
+            );
+          }
           const linkingNotes = shouldRewriteLinks ? get().getBacklinks(itemId) : [];
 
-          const newPath = await renameEntryOnDisk(item.filePath, fileName);
+          const newPath = await relocateNote(
+            itemId,
+            () => renameEntryOnDisk(item.filePath, fileName),
+            () => ({ name: newNoteName })
+          );
 
           // Rewrite incoming `[[oldName]]` wikilinks across referencing notes (Obsidian parity)
           if (linkingNotes.length > 0) {
@@ -1727,7 +1983,9 @@ const useNotesStore = create(
 
           set({ currentNoteId: buildId("note", newPath) });
         } else {
+          await settleUnsaved([itemId]);
           const newPath = await renameEntryOnDisk(item.filePath, trimmed);
+          pathEpoch += 1;
 
           await get().refreshRootFromDisk({
             ensureExpandedPath: newPath,
@@ -1930,7 +2188,15 @@ const useNotesStore = create(
           }
         }
 
-        const newPath = await moveEntryOnDisk(item.filePath, targetPath);
+        const relocate = () => moveEntryOnDisk(item.filePath, targetPath);
+        let newPath;
+        if (item.type === "note") {
+          newPath = await relocateNote(itemId, relocate, () => ({ parentId: destinationId }));
+        } else {
+          await settleUnsaved([itemId]);
+          newPath = await relocate();
+          pathEpoch += 1;
+        }
 
         await get().refreshRootFromDisk({
           ensureExpandedPath: targetPath,
@@ -1973,7 +2239,8 @@ const useNotesStore = create(
             : null;
         if (!targetPath) return [];
 
-        const movedIds = [];
+        await settleUnsaved(itemIds);
+        const results = [];
         for (const id of itemIds) {
           const item = state.items.find((entry) => entry.id === id);
           if (!item || !item.filePath) continue;
@@ -1983,17 +2250,22 @@ const useNotesStore = create(
             if (normalizedTarget.startsWith(`${normalizedSource}/`)) continue;
           }
           cancelPendingNoteWrite(item.filePath);
-          const newPath = await moveEntryOnDisk(item.filePath, targetPath);
-          movedIds.push(buildId(item.type === "note" ? "note" : "folder", newPath));
+          const relocate = () => moveEntryOnDisk(item.filePath, targetPath);
+          const newPath =
+            item.type === "note"
+              ? await relocateNote(id, relocate, () => ({ parentId: destinationId }))
+              : await relocate();
+          pathEpoch += 1;
+          results.push(buildId(item.type === "note" ? "note" : "folder", newPath));
         }
 
-        if (movedIds.length > 0) {
+        if (results.length > 0) {
           await get().refreshRootFromDisk({
             ensureExpandedPath: targetPath,
             silent: true,
           });
         }
-        return movedIds;
+        return results;
       },
 
       /** Batch-delete multiple items with a single vault refresh instead of K rescans. */

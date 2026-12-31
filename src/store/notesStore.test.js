@@ -106,15 +106,13 @@ describe("notesStore core behavior", () => {
 
     store
       .getState()
-      .updateNote(homeNote.id, "---\ntags:\n  - frontmatter\n---\n# Home\n#updated\n[[Project]]");
-    expect(store.getState().dirtyNoteIds).toContain(homeNote.id);
-
-    store
-      .getState()
-      .updateNoteMetadata(
+      .updateNote(
         homeNote.id,
         "---\ntags:\n  - frontmatter\nstatus: active\n---\n# Home\n#updated\n[[Project]]"
       );
+    expect(store.getState().dirtyNoteIds).toContain(homeNote.id);
+
+    store.getState().updateNoteMetadata(homeNote.id);
     const updated = store.getState().items.find((item) => item.id === homeNote.id);
 
     expect(updated.tags).toEqual(["frontmatter", "updated"]);

@@ -229,9 +229,7 @@ function wikiInline(
     if (variant === "read") return <span key={index}>{link}</span>;
     return (
       <span key={index} className="whitespace-nowrap">
-        <span className="marky-live-bracket">[[</span>
         {link}
-        <span className="marky-live-bracket">]]</span>
       </span>
     );
   });
@@ -274,9 +272,7 @@ function LiveDoc({
                   key={item.raw}
                   className={item.task ? `task${item.checked ? " done" : ""}` : undefined}
                 >
-                  <span className="marky-live-dash" aria-hidden>
-                    -
-                  </span>
+                  {!item.task && <span className="marky-live-dash" aria-hidden />}
                   {item.task ? (
                     <input
                       type="checkbox"

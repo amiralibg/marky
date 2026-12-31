@@ -4,6 +4,7 @@ import {
   mergeNoteProperties,
   parseFrontmatter,
   writeFrontmatter,
+  patchFrontmatterBlock,
 } from "./frontmatter";
 
 describe("frontmatter utilities", () => {
@@ -84,5 +85,15 @@ describe("frontmatter utilities", () => {
     expect(merged).toContain("cssClasses: wide-page");
     expect(merged).toContain("عنوان: یادداشت تست");
     expect(merged).toContain("status: active");
+  });
+});
+
+describe("patchFrontmatterBlock", () => {
+  it("replaces a list that stands at the margin, whole", () => {
+    const block = "---\ntitle: x\ntags:\n- a\n- b\n# note\nother: 1\n---";
+    expect(patchFrontmatterBlock(block, { tags: ["z", "b"] })).toMatch(
+      /^---\ntitle: x\ntags:\n {2}- z\n {2}- b\n# note\nother: 1\n---$/
+    );
+    expect(patchFrontmatterBlock(block, { tags: "" })).toBe("---\ntitle: x\n# note\nother: 1\n---");
   });
 });

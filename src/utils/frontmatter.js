@@ -234,7 +234,8 @@ const patchRawFrontmatter = (rawFrontmatter, updates) => {
       if (updateKeys.has(lower)) {
         // Consume any indented continuation lines belonging to this key
         i++;
-        while (i < lines.length && (/^\s+-\s/.test(lines[i]) || /^\s+\S/.test(lines[i]))) {
+        // (a list may also stand at the margin, which YAML allows)
+        while (i < lines.length && (/^\s*-(?:\s|$)/.test(lines[i]) || /^\s+\S/.test(lines[i]))) {
           i++;
         }
         const { key, value } = updateKeys.get(lower);
@@ -255,6 +256,12 @@ const patchRawFrontmatter = (rawFrontmatter, updates) => {
   }
 
   return out.join("\n").trim();
+};
+
+/** A `--- … ---` block with only `updates` changed; an empty value drops its key. */
+export const patchFrontmatterBlock = (block, updates) => {
+  const patched = patchRawFrontmatter(parseFrontmatter(block).raw, updates);
+  return patched ? `${FRONTMATTER_BOUNDARY}\n${patched}\n${FRONTMATTER_BOUNDARY}` : "";
 };
 
 export const writeFrontmatter = (content = "", attributes = {}) => {

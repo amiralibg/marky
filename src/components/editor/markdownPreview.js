@@ -1,13 +1,16 @@
 import { marked } from "marked";
 import hljs from "highlight.js/lib/common";
 import markedFootnote from "marked-footnote";
-import markedKatex from "marked-katex-extension";
-import "katex/dist/katex.min.css";
 import useNotesStore from "../../store/notesStore";
 import { slugify } from "../../utils/slugify";
 import { parseFrontmatter } from "../../utils/frontmatter";
 import { insertBlankLineSpacers } from "../../utils/blankLineSpacers";
-import { detectBaseDirection } from "../../utils/bidi";
+import { detectBaseDirection, detectDocumentDirection } from "../../utils/bidi";
+import { applyTextDirection, isolateCodeHtml, numeralStyle } from "../../utils/bidiDom";
+import { sanitizeToFragment } from "../../utils/sanitizeHtml";
+import { BLOCK_MATH_RE, INLINE_MATH_RE, renderMath } from "../../utils/math";
+import { dropTaskLines, markTaskLines, placeTaskLines } from "../../utils/taskList";
+import { parseFenceInfo, splitHighlightedLines } from "../../utils/codeFence";
 import {
   isAudioPath,
   isImagePath,
@@ -24,7 +27,7 @@ const BLOCK_ID_SUFFIX_RE = /(?:^|\s)\^([a-zA-Z0-9-]+)\s*$/;
 const CUSTOM_TASK_PREFIX_RE = /^\[([-/>!?*])\]\s+/;
 
 // Obsidian callout type normalization (maps aliases to canonical theme types)
-const CALLOUT_TYPE_ALIASES = {
+export const CALLOUT_TYPE_ALIASES = {
   note: "note",
   abstract: "abstract",
   summary: "abstract",
@@ -54,7 +57,7 @@ const CALLOUT_TYPE_ALIASES = {
   cite: "quote",
 };
 
-const CALLOUT_ICONS = {
+export const CALLOUT_ICONS = {
   note: '<path d="M12 20h9M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/>',
   abstract:
     '<path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2M9 5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2M9 5h6M9 12h6M9 16h4"/>',
@@ -87,13 +90,18 @@ let miniatureMode = false;
 let activeTextDirection = "auto";
 const MINIATURE_MEDIA = '<span class="mini-media"></span>';
 
-const blockDirAttr = () =>
-  activeTextDirection === "rtl" || activeTextDirection === "ltr" ? activeTextDirection : "auto";
+const isForcedDirection = () => activeTextDirection === "rtl" || activeTextDirection === "ltr";
 
-const resolveBlockDir = (sample) =>
-  activeTextDirection === "rtl" || activeTextDirection === "ltr"
-    ? activeTextDirection
-    : detectBaseDirection(sample);
+// Directions are written once, on the finished fragment, by
+// `applyTextDirection`. What the renderer emits is only the forced direction,
+// and `dir="auto"` in miniatures, which stay strings and skip that pass.
+const dirAttr = () =>
+  isForcedDirection() ? ` dir="${activeTextDirection}"` : miniatureMode ? ' dir="auto"' : "";
+
+const resolveBlockDir = (html) => {
+  if (isForcedDirection()) return activeTextDirection;
+  return miniatureMode ? detectBaseDirection(html.replace(/<[^>]*>/g, "")) : "ltr";
+};
 
 const escapeHtml = (value = "") =>
   value.replace(/[&<>"']/g, (char) => {
@@ -113,6 +121,12 @@ const escapeHtml = (value = "") =>
     }
   });
 
+const highlightCache = new Map();
+const HIGHLIGHT_CACHE_LIMIT = 300;
+// Guessing a language runs the text through every grammar in the bundle. On a
+// pasted log of a few thousand lines that is seconds spent on a wrong answer.
+const DETECT_LIMIT = 4000;
+
 /**
  * Highlight one code block's body to HTML.
  *
@@ -125,10 +139,40 @@ const escapeHtml = (value = "") =>
  * plain instead.
  */
 export const highlightCode = (text, lang, { detectLanguage = true } = {}) => {
-  if (lang && hljs.getLanguage(lang)) {
-    return hljs.highlight(text, { language: lang }).value;
+  const key = `${lang || (detectLanguage ? "?" : "")}\u0000${text}`;
+  const hit = highlightCache.get(key);
+  if (hit !== undefined) {
+    // Re-inserted, so the map's order is least recently used first.
+    highlightCache.delete(key);
+    highlightCache.set(key, hit);
+    return hit;
   }
-  return detectLanguage ? hljs.highlightAuto(text).value : escapeHtml(text);
+  let html;
+  if (lang && hljs.getLanguage(lang)) {
+    html = hljs.highlight(text, { language: lang, ignoreIllegals: true }).value;
+  } else if (detectLanguage && !lang && text.length <= DETECT_LIMIT) {
+    html = hljs.highlightAuto(text).value;
+  } else {
+    html = escapeHtml(text);
+  }
+  html = isolateCodeHtml(html);
+  highlightCache.set(key, html);
+  if (highlightCache.size > HIGHLIGHT_CACHE_LIMIT) {
+    highlightCache.delete(highlightCache.keys().next().value);
+  }
+  return html;
+};
+
+/** A block's code as HTML, in marked or numbered lines when its fence asks. */
+export const codeBodyHtml = (text, info) => {
+  const html = highlightCode(text, info.lang);
+  if (!info.lineNumbers && info.marked.size === 0) return html;
+  return splitHighlightedLines(html)
+    .map((line, index) => {
+      const cls = info.marked.has(index + 1) ? "code-line is-marked" : "code-line";
+      return `<span class="${cls}">${line}</span>`;
+    })
+    .join("\n");
 };
 
 /**
@@ -357,16 +401,29 @@ const buildImageTag = (target, alt = "", title = "") => {
     `alt="${escapeHtml(unescapeHtml(alt))}"`,
     'class="md-image"',
     `data-md-src="${escapeHtml(target)}"`,
-    // A broken image otherwise collapses to nothing, which reads as "the app
-    // dropped my picture". Marked instead, so the note shows what it looked for.
-    "onerror=\"this.classList.add('md-image-missing')\"",
-    "onload=\"this.classList.remove('md-image-missing')\"",
+    'loading="lazy"',
+    'decoding="async"',
   ];
   if (title) attrs.push(`title="${escapeHtml(unescapeHtml(title))}"`);
   if (size?.width) attrs.push(`width="${size.width}"`);
   if (size?.height) attrs.push(`height="${size.height}"`);
   return `<img ${attrs.join(" ")}>`;
 };
+
+// A broken image otherwise collapses to nothing, which reads as "the app
+// dropped my picture". Marked instead, so the note shows what it looked for.
+// Load and error do not bubble, but they can be captured on the way down, so
+// one pair of listeners covers every image in both modes. Inline handlers
+// would need the sanitiser to let `onerror` through.
+if (typeof document !== "undefined") {
+  const markMissing = (missing) => (event) => {
+    if (event.target?.classList?.contains("md-image")) {
+      event.target.classList.toggle("md-image-missing", missing);
+    }
+  };
+  document.addEventListener("error", markMissing(true), true);
+  document.addEventListener("load", markMissing(false), true);
+}
 
 /**
  * Obsidian's embed syntax, `![[target]]`.
@@ -467,6 +524,43 @@ const wikiEmbedExtension = {
   },
 };
 
+const miniatureMath = (token) => `<span class="mini-math">${escapeHtml(token.tex)}</span>`;
+
+const blockMathExtension = {
+  name: "blockMath",
+  level: "block",
+  start: (src) => src.indexOf("$$"),
+  tokenizer(src) {
+    const match = BLOCK_MATH_RE.exec(src);
+    return match && { type: "blockMath", raw: match[0], tex: match[1].trim() };
+  },
+  renderer(token) {
+    return miniatureMode
+      ? `<p>${miniatureMath(token)}</p>`
+      : `<p>${renderMath(token.tex, true)}</p>`;
+  },
+};
+
+const inlineMathExtension = {
+  name: "inlineMath",
+  level: "inline",
+  start: (src) => src.indexOf("$"),
+  tokenizer(src) {
+    const match = INLINE_MATH_RE.exec(src);
+    return (
+      match && {
+        type: "inlineMath",
+        raw: match[0],
+        tex: match[2].trim(),
+        display: match[1] === "$$",
+      }
+    );
+  },
+  renderer(token) {
+    return miniatureMode ? miniatureMath(token) : renderMath(token.tex, token.display);
+  },
+};
+
 const stripBlockId = (html = "") => {
   const match = BLOCK_ID_SUFFIX_RE.exec(html);
   if (!match) return { html, blockId: null };
@@ -479,12 +573,13 @@ const stripBlockId = (html = "") => {
 let extensionsRegistered = false;
 
 if (!extensionsRegistered) {
-  // Register footnotes and KaTeX before the custom renderer block
+  // Register footnotes before the custom renderer block
   marked.use(markedFootnote());
-  marked.use(markedKatex({ throwOnError: false }));
 
   marked.use({
     extensions: [
+      blockMathExtension,
+      inlineMathExtension,
       obsidianCommentBlockExtension,
       obsidianCommentInlineExtension,
       wikiEmbedExtension,
@@ -522,7 +617,7 @@ if (!extensionsRegistered) {
         const depth = typeof token === "object" ? token.depth : arguments[1];
         const plain = text.replace(/<[^>]*>/g, "");
         const id = slugify(plain);
-        return `<h${depth} id="${escapeHtml(id)}" dir="${blockDirAttr()}">${text}</h${depth}>\n`;
+        return `<h${depth} id="${escapeHtml(id)}"${dirAttr()}>${text}</h${depth}>\n`;
       },
       paragraph(token) {
         const rawText = typeof token === "object" ? token.text : token;
@@ -533,14 +628,14 @@ if (!extensionsRegistered) {
         // A task item in a loose list gets its checkbox prepended to this
         // paragraph with a newline after it — and paragraphs preserve newlines
         // (`white-space: break-spaces`), so the box sat on a line of its own.
-        return `<p dir="${blockDirAttr()}"${blockAttrs}>${html.replace(LEADING_CHECKBOX, "$1 ")}</p>\n`;
+        return `<p${dirAttr()}${blockAttrs}>${html.replace(LEADING_CHECKBOX, "$1 ")}</p>\n`;
       },
       list(body, ordered, start) {
         const isToken = body && typeof body === "object";
         const content = isToken ? body.raw || "" : body;
         const isOrdered = isToken ? body.ordered : ordered;
         const startNum = isToken ? body.start : start;
-        const dir = resolveBlockDir(content.replace(/<[^>]*>/g, ""));
+        const dir = resolveBlockDir(content);
         const tag = isOrdered ? "ol" : "ul";
         const startAttr = isOrdered && startNum && startNum !== 1 ? ` start="${startNum}"` : "";
         return `<${tag} dir="${dir}"${startAttr}>\n${content}</${tag}>\n`;
@@ -556,7 +651,7 @@ if (!extensionsRegistered) {
 
         if (isTask) {
           const checkbox = `<input type="checkbox"${isChecked ? ' checked=""' : ""} disabled="">`;
-          return `<li dir="${blockDirAttr()}"${blockAttrs}>${checkbox} ${text}</li>\n`;
+          return `<li${dirAttr()}${blockAttrs}>${checkbox} ${text}</li>\n`;
         }
 
         // Obsidian custom task statuses: `- [-]`, `- [/]`, `- [>]`, `- [!]`, `- [?]`, `- [*]`
@@ -567,12 +662,12 @@ if (!extensionsRegistered) {
           const checkbox = `<input type="checkbox" class="md-task-custom" data-task-status="${escapeHtml(
             status
           )}" disabled="">`;
-          return `<li dir="${blockDirAttr()}" class="md-task-item-custom" data-task-status="${escapeHtml(
+          return `<li${dirAttr()} class="md-task-item-custom" data-task-status="${escapeHtml(
             status
           )}"${blockAttrs}>${checkbox} ${rest}</li>\n`;
         }
 
-        return `<li dir="${blockDirAttr()}"${blockAttrs}>${text}</li>\n`;
+        return `<li${dirAttr()}${blockAttrs}>${text}</li>\n`;
       },
       blockquote(token) {
         const body = typeof token === "object" ? token.text : token;
@@ -591,11 +686,13 @@ if (!extensionsRegistered) {
           const trailingBody = (calloutMatch[5] || "").trim();
 
           const titleText = customTitle || rawType.charAt(0).toUpperCase() + rawType.slice(1);
+          const titleSpan = `<span class="callout-label"${
+            customTitle ? "" : " data-default-title"
+          }>${titleText}</span>`;
           const contentHtml =
-            (firstParaRest ? `<p dir="${blockDirAttr()}">${firstParaRest}</p>\n` : "") +
-            trailingBody;
+            (firstParaRest ? `<p${dirAttr()}>${firstParaRest}</p>\n` : "") + trailingBody;
           // Resolve direction from custom title + body (ignoring English [!type] tag)
-          const dirSample = `${customTitle} ${firstParaRest} ${trailingBody.replace(/<[^>]*>/g, "")}`;
+          const dirSample = `${customTitle} ${firstParaRest} ${trailingBody}`;
           const dir = resolveBlockDir(dirSample);
           const iconPath = CALLOUT_ICONS[type] || CALLOUT_ICONS.note;
           const iconSvg =
@@ -611,7 +708,7 @@ if (!extensionsRegistered) {
               `<details class="callout callout-${escapeHtml(type)}" data-callout="${escapeHtml(
                 type
               )}" dir="${dir}"${openAttr}>` +
-              `<summary class="callout-title">${iconSvg}<span dir="auto">${titleText}</span>${chevron}</summary>` +
+              `<summary class="callout-title">${iconSvg}${titleSpan}${chevron}</summary>` +
               (contentHtml ? `<div class="callout-content">${contentHtml}</div>` : "") +
               "</details>\n"
             );
@@ -621,17 +718,13 @@ if (!extensionsRegistered) {
             `<div class="callout callout-${escapeHtml(type)}" data-callout="${escapeHtml(
               type
             )}" dir="${dir}">` +
-            `<div class="callout-title">${iconSvg}<span dir="auto">${titleText}</span></div>` +
+            `<div class="callout-title">${iconSvg}${titleSpan}</div>` +
             (contentHtml ? `<div class="callout-content">${contentHtml}</div>` : "") +
             "</div>\n"
           );
         }
 
-        // `dir="auto"` only considers text that isn't already inside an element
-        // carrying its own `dir` — and every paragraph in here has one, so the
-        // blockquote always resolved LTR and hung its rule on the left of a
-        // Persian quote. Resolve the direction from the quote's own text.
-        const dir = resolveBlockDir(body.replace(/<[^>]*>/g, ""));
+        const dir = resolveBlockDir(body);
         return `<blockquote dir="${dir}">${body}</blockquote>\n`;
       },
       // Wrap tables so a wide one scrolls inside its own box instead of
@@ -639,7 +732,7 @@ if (!extensionsRegistered) {
       // border, which a <table> can't clip on its own.
       table(header, body) {
         const tbody = body ? `<tbody>${body}</tbody>` : "";
-        const dir = resolveBlockDir(`${header} ${body}`.replace(/<[^>]*>/g, ""));
+        const dir = resolveBlockDir(`${header} ${body}`);
         return `<div class="table-wrap" dir="${dir}"><table dir="${dir}"><thead>${header}</thead>${tbody}</table></div>\n`;
       },
       // marked 9 calls this as `tablecell(content, { header, align })`; newer
@@ -653,7 +746,7 @@ if (!extensionsRegistered) {
         const align = (isToken ? token.align : flags?.align) || "";
         const tag = isHeader ? "th" : "td";
         const alignAttr = align ? ` style="text-align:${align}"` : "";
-        return `<${tag} dir="${blockDirAttr()}"${alignAttr}>${content}</${tag}>\n`;
+        return `<${tag}${dirAttr()}${alignAttr}>${content}</${tag}>\n`;
       },
       codespan(code) {
         const text = typeof code === "object" ? code.text : code;
@@ -661,7 +754,8 @@ if (!extensionsRegistered) {
       },
       code(code, language) {
         const text = typeof code === "object" ? code.text : code;
-        const lang = typeof code === "object" ? code.lang : language;
+        const info = parseFenceInfo(typeof code === "object" ? code.lang : language);
+        const { lang } = info;
 
         if (miniatureMode) {
           return lang === "mermaid"
@@ -674,8 +768,12 @@ if (!extensionsRegistered) {
           return `<div class="mermaid-wrapper" dir="ltr"><div class="mermaid">${escapeHtml(text)}</div></div>`;
         }
 
-        const highlighted = highlightCode(text, lang);
         const langLabel = lang || "text";
+        const highlighted = codeBodyHtml(text, info);
+        const label = info.title
+          ? `<span class="code-block-title" dir="${detectBaseDirection(info.title)}">${escapeHtml(info.title)}</span>` +
+            `<span class="code-block-lang">${escapeHtml(langLabel)}</span>`
+          : `<span class="code-block-lang">${escapeHtml(langLabel)}</span>`;
         // Full entity escaping, not just the quotes: a `&` left raw meant a
         // block containing `&quot;` was handed back to the copy button decoded
         // as `"`.
@@ -696,9 +794,9 @@ if (!extensionsRegistered) {
           "</svg>";
 
         return (
-          '<div class="code-block-wrapper" dir="ltr">' +
+          `<div class="code-block-wrapper${info.lineNumbers ? " has-line-numbers" : ""}" dir="ltr">` +
           '<div class="code-block-header">' +
-          `<span class="code-block-lang">${escapeHtml(langLabel)}</span>` +
+          label +
           `<button type="button" class="code-copy-btn" data-code="${escapedCode}" title="Copy code" aria-label="Copy code">${copyIcon}${checkIcon}</button>` +
           "</div>" +
           `<pre dir="ltr"><code class="hljs language-${escapeHtml(langLabel)}">${highlighted}</code></pre>` +
@@ -706,20 +804,6 @@ if (!extensionsRegistered) {
         );
       },
     },
-  });
-  // Renderer-only overrides for the KaTeX extension's tokens. marked chains a
-  // renderer registered under an existing extension name in front of the old
-  // one and falls through to it on `false`, so outside a miniature KaTeX
-  // renders exactly as before.
-  marked.use({
-    extensions: ["inlineKatex", "blockKatex"].map((name) => ({
-      name,
-      renderer(token) {
-        if (!miniatureMode) return false;
-        const math = `<span class="mini-math">${escapeHtml(token.text || "")}</span>`;
-        return name === "blockKatex" ? `<p>${math}</p>` : math;
-      },
-    })),
   });
   extensionsRegistered = true;
 }
@@ -769,7 +853,8 @@ export const renderFrontmatterCard = (attributes = {}) => {
   );
 };
 
-const renderBody = (previewMarkdown) => {
+/** The body's block tokens, ready for `marked.parser`. */
+const lexBody = (previewMarkdown) => {
   const tokens = marked.lexer(previewMarkdown);
 
   // The footnote extension emits its section as the first token and relies on
@@ -783,6 +868,13 @@ const renderBody = (previewMarkdown) => {
 
   const tokensWithBlankLines = insertBlankLineSpacers(tokens);
 
+  // Code and formulas are rendered from their own text, by something that would
+  // take a task's number for part of it.
+  marked.walkTokens(tokensWithBlankLines, (token) => {
+    if (token.type === "code" && token.text) token.text = dropTaskLines(token.text);
+    if (token.tex) token.tex = dropTaskLines(token.tex);
+  });
+
   // Run the registered `walkTokens` hooks — the wikilink resolver above, and
   // whatever the extensions installed. `marked.parse()` does this; `lexer` +
   // `parser` do not, and marked-footnote depends on it: it latches a
@@ -794,20 +886,143 @@ const renderBody = (previewMarkdown) => {
   if (marked.defaults.walkTokens) {
     marked.walkTokens(tokensWithBlankLines, marked.defaults.walkTokens);
   }
-
-  return marked.parser(tokensWithBlankLines);
+  return tokensWithBlankLines;
 };
 
-export const renderMarkdownPreview = (markdown, { textDirection = "auto" } = {}) => {
-  const parsed = parseFrontmatter(markdown);
-  const frontmatterHtml = parsed.hasFrontmatter ? renderFrontmatterCard(parsed.attributes) : "";
-  const prevDir = activeTextDirection;
+const renderBody = (previewMarkdown) => marked.parser(lexBody(previewMarkdown));
+
+const withDirection = (textDirection, render) => {
+  const previous = activeTextDirection;
   activeTextDirection = textDirection || "auto";
   try {
-    return frontmatterHtml + renderBody(parsed.body);
+    return render();
   } finally {
-    activeTextDirection = prevDir;
+    activeTextDirection = previous;
   }
+};
+
+const countNewlines = (text = "") => {
+  let count = 0;
+  for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) count += 1;
+  return count;
+};
+
+const isSpacer = (token) => token?.type === "html" && token.block && /^\s*$/.test(token.raw || "");
+
+/** Cut the block tokens into stretches of about `size` characters. */
+const cutPieces = (tokens, firstLine, size) => {
+  const pieces = [];
+  let from = 0;
+  let taken = 0;
+  let line = firstLine;
+  let startLine = firstLine;
+  for (let i = 0; i < tokens.length; i++) {
+    // Only between paragraphs, and never between a heading and what it heads:
+    // the stylesheet spaces those by looking at their neighbours.
+    const clean = isSpacer(tokens[i - 1]) && tokens[i - 2]?.type !== "heading";
+    if (i > from && (taken >= size * 4 || (taken >= size && clean))) {
+      pieces.push({ from, to: i, line: startLine });
+      from = i;
+      taken = 0;
+      startLine = line;
+    }
+    const raw = tokens[i].raw || "";
+    taken += raw.length;
+    line += countNewlines(raw);
+  }
+  pieces.push({ from, to: tokens.length, line: startLine });
+  return pieces;
+};
+
+/**
+ * Render a note in pieces.
+ *
+ * A long note is thousands of elements, and the browser needs far longer to
+ * style and lay them out than Marky does to make them. In pieces, the part
+ * being read can be on the page at once and the rest can follow between frames,
+ * in whatever order suits the reader.
+ *
+ * Every piece arrives finished: made safe, and laid out for mixed-direction
+ * text, while still detached (see `applyTextDirection` for why that matters).
+ * Its headings carry `data-line`, the source line they stand on, and with
+ * `taskLines` its checkboxes carry `data-task-line`.
+ *
+ * @returns {{ pieces: { line: number }[], render: (index: number) => DocumentFragment }}
+ */
+export const startMarkdownRender = (
+  markdown,
+  { textDirection = "auto", pieceSize = Infinity, taskLines = false } = {}
+) => {
+  const source = taskLines ? markTaskLines(markdown || "") : markdown || "";
+  const parsed = parseFrontmatter(source);
+  const card = parsed.hasFrontmatter ? renderFrontmatterCard(parsed.attributes) : "";
+  const tokens = withDirection(textDirection, () => lexBody(parsed.body));
+  const layout = {
+    direction: textDirection,
+    context: detectDocumentDirection(source),
+    numerals: numeralStyle(source),
+  };
+  const bodyLine = 1 + countNewlines(source.slice(0, source.length - parsed.body.length));
+  const pieces = cutPieces(tokens, bodyLine, pieceSize);
+
+  return {
+    pieces,
+    render(index) {
+      const { from, to, line: startLine } = pieces[index];
+      const own = tokens.slice(from, to);
+      const html = placeTaskLines(
+        (index === 0 ? card : "") + withDirection(textDirection, () => marked.parser(own))
+      );
+      const fragment = sanitizeToFragment(html);
+      applyTextDirection(fragment, layout);
+
+      // Only a page put together from pieces has to find its way by line.
+      if (pieceSize === Infinity) return fragment;
+      const lines = [];
+      let line = startLine;
+      for (const token of own) {
+        if (token.type === "heading") lines.push(line);
+        line += countNewlines(token.raw);
+      }
+      const headings = [...fragment.children].filter((el) => /^H[1-6]$/.test(el.tagName));
+      // A heading written as HTML would shift every one after it.
+      if (headings.length === lines.length) {
+        headings.forEach((el, i) => el.setAttribute("data-line", lines[i]));
+      }
+      return fragment;
+    },
+  };
+};
+
+/** A whole note as DOM ready for the page. */
+export const renderMarkdownFragment = (markdown, options) =>
+  startMarkdownRender(markdown, options).render(0);
+
+/** `renderMarkdownFragment` as a string, for exports. */
+export const renderMarkdownPreview = (markdown, options) => {
+  const holder = document.createElement("div");
+  holder.appendChild(renderMarkdownFragment(markdown, options));
+  return holder.innerHTML;
+};
+
+/**
+ * One block or span of a note, for the Live-mode widgets.
+ *
+ * @returns {DocumentFragment}
+ */
+export const renderMarkdownPiece = (
+  source,
+  { inline = false, textDirection = "auto", context = null } = {}
+) => {
+  let html = "";
+  try {
+    html = inline ? marked.parseInline(source) : marked.parse(source);
+  } catch {
+    html = "";
+  }
+  const fragment = sanitizeToFragment(html);
+  applyTextDirection(fragment, { direction: textDirection, context });
+  return fragment;
 };
 
 /**

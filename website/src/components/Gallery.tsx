@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useReveal } from "../lib/motion";
+import SectionHead from "./SectionHead";
 
 type Shot = {
   id: string;
@@ -74,7 +75,6 @@ const SHOTS: Shot[] = [
 ];
 
 export default function Gallery() {
-  const headingRef = useReveal<HTMLDivElement>();
   const frameRef = useReveal<HTMLDivElement>();
   const [active, setActive] = useState(SHOTS[0].id);
 
@@ -82,16 +82,10 @@ export default function Gallery() {
 
   return (
     <section id="screenshots" className="section-x scroll-mt-16 py-20 md:py-28">
-      <div
-        ref={headingRef}
-        className="reveal grid gap-5 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] lg:items-end lg:gap-16"
-      >
-        <h2 className="display text-[clamp(36px,6.5vw,72px)]">Straight from the app.</h2>
-        <p className="lede max-w-[34rem]">
-          Every shot is Marky running on a demo vault, in Vault and Vault Dark. Fourteen other
-          themes ship with it.
-        </p>
-      </div>
+      <SectionHead title="Straight from the app.">
+        Every shot is Marky running on a demo vault, in Vault and Vault Dark. Fourteen other themes
+        ship with it.
+      </SectionHead>
 
       <div className="seg mt-10 md:mt-14" role="group" aria-label="Choose a screenshot">
         {SHOTS.map((item) => (

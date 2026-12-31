@@ -62,6 +62,28 @@
   letter-spacing: 0 !important;
 }
 
+/* Persian letters stack dots and marks above and below the line, and need more
+   room between lines than Latin does. Live mode does the same. */
+.markdown-preview :is(p, li, blockquote, dd):dir(rtl) {
+  line-height: 1.85;
+}
+
+/* Persian has no italic. Slanting an upright Arabic-script font leans it the
+   wrong way for its own direction, so emphasis is weight. */
+.markdown-preview .rtl-emphasis {
+  font-style: normal;
+  font-weight: 560;
+}
+
+/* A list numbers itself in the digits its note is written with. */
+.markdown-preview ol[data-numerals="persian"] {
+  list-style-type: persian;
+}
+
+.markdown-preview ol[data-numerals="arabic"] {
+  list-style-type: arabic-indic;
+}
+
 .markdown-preview :is(h1, h2, h3, h4, h5, h6):dir(rtl) {
   line-height: 1.45;
   letter-spacing: 0 !important;
@@ -182,7 +204,6 @@
   white-space: break-spaces;
 }
 
-.markdown-preview blockquote,
 .markdown-preview th,
 .markdown-preview td {
   white-space: break-spaces;
@@ -321,6 +342,55 @@
   user-select: none;
 }
 
+/* A title from the fence (```js title="app.js") leads the header; the language
+   steps back beside the copy button. */
+.markdown-preview .code-block-title {
+  font-family: var(--font-family-mono);
+  font-size: 0.76em;
+  font-weight: 500;
+  color: var(--color-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.markdown-preview .code-block-title + .code-block-lang {
+  margin-inline-start: auto;
+  margin-inline-end: 0.5em;
+}
+
+/* Lines are only wrapped when the fence asks for marks or numbers. */
+.markdown-preview .code-line {
+  display: inline-block;
+  min-width: 100%;
+}
+
+.markdown-preview .code-line.is-marked {
+  margin-inline: -1.467em;
+  padding-inline: calc(1.467em - 3px) 1.467em;
+  min-width: calc(100% + 2.934em);
+  box-sizing: border-box;
+  border-inline-start: 3px solid var(--color-accent);
+  background: color-mix(in srgb, var(--color-accent) 11%, transparent);
+}
+
+.markdown-preview .has-line-numbers pre code {
+  counter-reset: line;
+}
+
+.markdown-preview .has-line-numbers .code-line::before {
+  counter-increment: line;
+  content: counter(line);
+  display: inline-block;
+  width: 2ch;
+  margin-inline-end: 1.6ch;
+  text-align: end;
+  color: var(--color-text-muted);
+  opacity: 0.6;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
 /* The copy button is chrome — it stays out of the way until you're on the
    block, then fades in. Focus keeps it visible for keyboard users. */
 .markdown-preview .code-copy-btn {
@@ -407,6 +477,42 @@
   tab-size: 2;
 }
 
+/* ── Small HTML ──────────────────────────────────────────────
+   The tags people write by hand in notes. */
+.markdown-preview kbd {
+  display: inline-block;
+  padding: 0.05em 0.45em;
+  border-radius: 6px;
+  background: var(--color-bg-editor);
+  box-shadow:
+    inset 0 0 0 1px var(--md-line),
+    inset 0 -1.5px 0 0 var(--md-line);
+  font-family: var(--font-family-sans);
+  font-size: 0.82em;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+
+.markdown-preview details:not(.callout) {
+  margin: var(--md-block-space) 0;
+  padding: 0.5em 1em;
+  border-radius: var(--md-radius);
+  background: var(--md-surface);
+}
+
+.markdown-preview details:not(.callout) > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.markdown-preview details:not(.callout)[open] > summary {
+  margin-bottom: 0.35em;
+}
+
+.markdown-preview :is(sub, sup) {
+  line-height: 0;
+}
+
 /* ── Blockquotes ─────────────────────────────────────────────
    A rule in the margin, no fill. The old filled box read as a grey slab the
    width of the column and buried the quote it was meant to lift. */
@@ -416,6 +522,10 @@
   padding-inline-start: 1.1em;
   color: var(--color-text-secondary);
   background: none;
+}
+
+.markdown-preview blockquote p {
+  color: inherit;
 }
 
 .markdown-preview blockquote blockquote {
@@ -497,8 +607,6 @@
 .markdown-preview li:has(> input[type="checkbox"]),
 .markdown-preview li:has(> p:first-child > input[type="checkbox"]:first-child) {
   list-style: none;
-  margin-inline-start: -1.6em;
-  padding-inline-start: 0;
 }
 
 /* 17px boxes at radius 5: a hairline ring when open, filled accent with a
@@ -511,7 +619,9 @@
   width: 1.03em;
   height: 1.03em;
   margin: 0;
-  margin-inline-end: 0.6em;
+  /* In front of the item, where a bullet would be, so a long task wraps under
+     its own text. */
+  margin-inline: -1.75em 0.47em;
   vertical-align: -0.17em;
   border-radius: 5px;
   background: transparent center / 100% 100% no-repeat;
@@ -561,6 +671,12 @@
   border-radius: var(--md-radius);
   overflow-x: auto;
   overscroll-behavior-x: contain;
+}
+
+/* A block's own `dir` lays out its inside, not where it stands: that takes the
+   margin. Without it a Persian table sat on the left of a Persian page. */
+.markdown-preview .table-wrap[dir="rtl"] {
+  margin-left: auto;
 }
 
 .markdown-preview table {
@@ -1177,6 +1293,43 @@
 .markdown-preview input[type="checkbox"].md-task-custom[data-task-status="?"] {
   box-shadow: inset 0 0 0 1.5px #7c3aed;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 17 17'%3E%3Cpath d='M6.5 6.5a2 2 0 1 1 2.7 1.85c-.7.35-.7.95-.7 1.4M8.5 12.5v.2' fill='none' stroke='%237c3aed' stroke-width='1.8' stroke-linecap='round'/%3E%3C/svg%3E");
+}
+
+/* ── Link preview card ───────────────────────────────────────── */
+.link-preview {
+  cursor: pointer;
+  background: var(--color-bg-editor);
+  box-shadow: var(--pop-shadow);
+}
+
+.link-preview-body {
+  max-height: 260px;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, black 78%, transparent);
+  mask-image: linear-gradient(to bottom, black 78%, transparent);
+}
+
+.link-preview .markdown-preview {
+  font-size: 0.84rem;
+  max-width: none;
+  pointer-events: none;
+}
+
+.link-preview .markdown-preview h1 {
+  font-size: 1.4em;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .link-preview {
+    animation: link-preview-in 160ms cubic-bezier(0.2, 0, 0, 1);
+  }
+
+  @keyframes link-preview-in {
+    from {
+      opacity: 0;
+      transform: scale(0.97);
+    }
+  }
 }
 
 /* ── Transclusions & Media Embeds ─────────────────────────────── */

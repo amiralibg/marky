@@ -68,7 +68,8 @@ export const buildSyntaxHighlighting = (accentColor = "var(--color-accent)") => 
       { tag: t.link, color: accentColor, textDecoration: "underline" },
       { tag: t.url, color: accentColor },
       { tag: t.monospace, color: syntaxColor("monospace") },
-      { tag: t.quote, color: syntaxColor("quote"), fontStyle: "italic" },
+      { tag: t.quote, color: syntaxColor("quote") },
+      { tag: t.special(t.string), color: syntaxColor("string") },
       { tag: t.list, color: syntaxColor("list") },
       { tag: t.meta, color: syntaxColor("meta") },
       { tag: t.keyword, color: syntaxColor("keyword") },
@@ -156,6 +157,9 @@ export const markyTheme = EditorView.theme(
     },
     ".cm-rtl-line": {
       textAlign: "right",
+      // Persian letters stack dots and marks above and below the line, and need
+      // more room between lines than Latin does. Read mode does the same.
+      lineHeight: "var(--marky-rtl-line-height, inherit)",
       letterSpacing: "0 !important",
     },
     ".cm-ltr-line": {

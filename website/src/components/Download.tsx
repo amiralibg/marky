@@ -1,3 +1,4 @@
+import StickyNote from "./StickyNote";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy } from "lucide-react";
 import { archLabel, osLabel, type DetectedPlatform } from "../lib/platform";
@@ -98,8 +99,14 @@ export default function Download({ release, platform }: Props) {
   }, [release, os, arch, primary]);
 
   return (
-    <section id="download" className="section-x scroll-mt-16 py-20 md:py-28">
-      <div className="grid gap-12 lg:grid-cols-[minmax(0,0.85fr)_minmax(0,1.15fr)] lg:gap-16">
+    <section id="download" className="section-x relative scroll-mt-16 py-20 md:py-28">
+      <StickyNote
+        className="note-download"
+        paper="pink"
+        tilt={4}
+        notes={["No account, no email, no trial. Just the app."]}
+      />
+      <div className="grid gap-12 lg:grid-cols-[minmax(0,0.85fr)_minmax(0,1.15fr)] lg:items-start lg:gap-16">
         <div ref={copyRef} className="reveal">
           <p className="kicker">Installers · under 10 MB</p>
           <h2 className="display mt-4 text-[clamp(36px,5.5vw,64px)]">Mac, Windows, Linux.</h2>

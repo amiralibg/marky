@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
 import { marked } from "marked";
+import { renderForExport } from "../../utils/exportHtml";
 import useUIStore from "../../store/uiStore";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { save } from "@tauri-apps/plugin-dialog";
@@ -112,7 +113,7 @@ const ExportModal = ({ isOpen, onClose, note }) => {
           onClose();
         }
       } else if (exportFormat === "copy-html") {
-        const htmlContent = marked(note.content || "");
+        const { html: htmlContent } = renderForExport(note.name, note.content || "", marked);
         await writeText(htmlContent);
         addNotification("Formatted HTML copied to clipboard!", "success");
         onClose();

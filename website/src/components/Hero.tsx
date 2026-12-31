@@ -4,6 +4,7 @@ import type { DetectedPlatform } from "../lib/platform";
 import { FALLBACK_RELEASE_URL, formatBytes, nativeAsset, type ReleaseInfo } from "../lib/releases";
 import AppWindow, { type ReadingFont } from "./AppWindow";
 import BuiltBy from "./BuiltBy";
+import StickyNote from "./StickyNote";
 
 type Props = {
   release: ReleaseInfo | null;
@@ -28,16 +29,35 @@ export default function Hero({ release, platform, loading, error }: Props) {
       <div className="enter">
         <div className="grid gap-8 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] lg:items-end lg:gap-16">
           <h1 className="display text-[clamp(52px,10.5vw,124px)] !leading-[0.98] text-ink">
-            Notes that <span className="hero-bracket">[[</span>
-            <span className="hero-link">link</span>
-            <span className="hero-bracket">]]</span>
+            Notes that{" "}
+            <span className="hero-wiki">
+              <span className="hero-bracket" aria-hidden>
+                [[
+              </span>
+              <span className="hero-word">
+                <a href="#graph" className="hero-link">
+                  link
+                </a>
+              </span>
+              <span className="hero-bracket" aria-hidden>
+                ]]
+              </span>
+              <span className="hero-caret" aria-hidden />
+              <span className="hero-card" aria-hidden>
+                <b>link</b>
+                <span>
+                  A word in brackets that opens another note. Point at one in Marky and you get a
+                  card like this, with the note inside.
+                </span>
+              </span>
+            </span>
           </h1>
 
           <div className="lg:pb-2">
             <p className="lede max-w-[34rem]">
               Point Marky at a folder and start writing. Your notes stay plain Markdown on your own
-              disk, wiki links work between them, and there is no account to make or server to sync
-              with.
+              disk, wiki links work between them, and Persian and English share a line without
+              tripping over each other. No account, no server.
             </p>
 
             <div className="mt-7 flex flex-col items-stretch gap-2 sm:flex-row sm:flex-wrap sm:items-center">
@@ -90,7 +110,17 @@ export default function Hero({ release, platform, loading, error }: Props) {
       </div>
 
       <div className="enter mt-10 md:mt-14">
-        <AppWindow readingFont={font} />
+        <div className="relative">
+          <StickyNote
+            className="note-hero"
+            paper="yellow"
+            tilt={4}
+            notes={["Drag me. I am only paper.", "The real ones are files. Harder to lose."]}
+          />
+          <div className="hero-window">
+            <AppWindow readingFont={font} />
+          </div>
+        </div>
       </div>
 
       <div className="mt-5 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">

@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { renderMarkdownPreview } from "./markdownPreview";
+import { resolveTextDirection } from "../../utils/bidi";
+import { tidyPersian } from "../../utils/tidyPersian";
+import { renderMarkdownPreview, startMarkdownRender } from "./markdownPreview";
 import {
   buildImageMarkdown,
   setAttachmentContext,
@@ -145,7 +147,7 @@ describe("Obsidian syntax & Farsi BiDi preview", () => {
     const html = renderMarkdownPreview("> [!tip]+ نکته مهم\n> محتوای فارسی اینجاست\n");
     expect(html).toContain('<details class="callout callout-tip"');
     expect(html).toContain('dir="rtl"');
-    expect(html).toContain(" open>");
+    expect(html).toMatch(/<details[^>]* open(=""|>| )/);
     expect(html).toContain("نکته مهم");
   });
 
@@ -183,11 +185,114 @@ describe("Obsidian syntax & Farsi BiDi preview", () => {
       "# React Guide\n\nReact یک کتابخانه است با `const x = 1`.\n\n- API اول\n",
       { textDirection: "rtl" }
     );
-    expect(html).toContain('dir="rtl">React Guide</h1>');
+    expect(html).toContain('dir="rtl"><bdi dir="ltr">React Guide</bdi></h1>');
     expect(html).toContain(
-      '<p dir="rtl">React یک کتابخانه است با <code dir="ltr">const x = 1</code>.</p>'
+      '<p dir="rtl"><bdi dir="ltr">React</bdi> یک کتابخانه است با <code dir="ltr">const x = 1</code>.</p>'
     );
     expect(html).toContain('<ul dir="rtl">');
-    expect(html).toContain('<li dir="rtl">API اول</li>');
+    expect(html).toContain('<li dir="rtl"><bdi dir="ltr">API</bdi> اول</li>');
+  });
+});
+
+describe("untrusted notes", () => {
+  it("drops anything in a note that would run", () => {
+    const html = renderMarkdownPreview(
+      [
+        '<img src="x" onerror="alert(1)">',
+        "",
+        "<script>alert(2)</script>",
+        "",
+        '[a](javascript:alert(3)) and <a href="JaVaScRiPt:alert(4)">b</a>',
+        "",
+        '<iframe src="https://evil.example"></iframe>',
+        "",
+        '<div style="position:fixed;inset:0">cover</div>',
+      ].join("\n")
+    );
+    expect(html).not.toMatch(/onerror|<script|javascript:|evil\.example|position:\s*fixed/i);
+    expect(html).toContain("cover");
+  });
+
+  it("leaves no link the app would follow in its own window", () => {
+    const html = renderMarkdownPreview(
+      [
+        '<svg><a xlink:href="https://evil.example"><text>x</text></a></svg>',
+        "",
+        '<map name="m"><area href="https://evil.example" shape="rect"></map>',
+        "",
+        '<math href="https://evil.example"><mi>x</mi></math>',
+        "",
+        '<iframe class="md-pdf-frame" src="//evil.example/x.pdf"></iframe>',
+        "",
+        '<iframe class="md-pdf-frame" src="/local.html"></iframe>',
+        "",
+        '<iframe class="md-pdf-frame" src="/\\evil.example/x.pdf"></iframe>',
+      ].join("\n")
+    );
+    expect(html).not.toMatch(/evil\.example|<iframe|<area/);
+    expect(renderMarkdownPreview("[ok](https://good.example)")).toContain(
+      'href="https://good.example"'
+    );
+  });
+
+  it("does not let a note cover the app", () => {
+    const html = renderMarkdownPreview('<div style="position:absolute;color:red">x</div>');
+    expect(html).not.toContain("position");
+    expect(html).toContain("red");
+  });
+
+  it("keeps the HTML people do write in notes", () => {
+    const html = renderMarkdownPreview(
+      "<kbd>⌘K</kbd> H<sub>2</sub>O <u>under</u>\n\n<details open><summary>More</summary>Body</details>\n"
+    );
+    expect(html).toContain("<kbd>⌘K</kbd>");
+    expect(html).toContain("<sub>2</sub>");
+    expect(html).toMatch(/<details open/);
+  });
+
+  it("keeps a formula's source for copying and screen readers", () => {
+    const html = renderMarkdownPreview("Inline $a^2$ here");
+    expect(html).toContain('<annotation encoding="application/x-tex">a^2</annotation>');
+  });
+});
+
+describe("fenced code", () => {
+  it("reads a title and marked lines from the info string", () => {
+    const html = renderMarkdownPreview('```js title="app.js" {2}\nconst a = 1;\nconst b = 2;\n```');
+    expect(html).toContain('<span class="code-block-title" dir="ltr">app.js</span>');
+    expect(html).toContain('class="hljs language-js"');
+    expect(html).toContain(
+      '<span class="code-line is-marked"><span class="hljs-keyword">const</span> b'
+    );
+  });
+
+  it("keeps a statement in order around Persian names and strings", () => {
+    const html = renderMarkdownPreview('```js\nconst سلام = "درود دنیا";\n```');
+    expect(html).toContain('<bdi dir="rtl">سلام</bdi>');
+    expect(html).toContain('<bdi dir="rtl">درود دنیا</bdi>');
+  });
+});
+
+describe("odd notes", () => {
+  it("does not freeze on long unbroken lines", () => {
+    const start = performance.now();
+    for (const piece of ["a", "a.", "[[", "](", "<a", "`", "$", "-"]) {
+      const line = piece.repeat(Math.ceil(60000 / piece.length));
+      tidyPersian(`سلام ${line}`);
+      resolveTextDirection(`سلام ${line}`);
+    }
+    expect(performance.now() - start).toBeLessThan(3000);
+  });
+
+  it("numbers no task inside code, wherever the fence stands", () => {
+    const { pieces, render } = startMarkdownRender(
+      "- ```js\n  - [ ] in code\n  ```\n\n```x``` text\n\n- [ ] real\n",
+      { taskLines: true, pieceSize: 4000 }
+    );
+    const holder = document.createElement("div");
+    pieces.forEach((_, i) => holder.append(render(i)));
+    expect(holder.querySelector("pre").textContent).toBe("- [ ] in code");
+    expect(holder.querySelector("[data-task-line]").dataset.taskLine).toBe("7");
+    expect(holder.textContent).not.toMatch(/[\uE000\uE001]/);
   });
 });

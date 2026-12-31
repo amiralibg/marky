@@ -1,4 +1,7 @@
-@import "tailwindcss";
+/* Only the app's own files: a scan of the whole repo also picked up the
+   website's classes and shipped them. */
+@import "tailwindcss" source("./");
+@source "../index.html";
 
 /* Redesign fonts — self-hosted from Google Fonts (latin + latin-ext variable
    woff2). No runtime network dependency. To extend coverage, re-run the

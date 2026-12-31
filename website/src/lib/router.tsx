@@ -1,3 +1,5 @@
+import { flushSync } from "react-dom";
+import { pageView } from "./view";
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { prefersReducedMotion } from "./motion";
 
@@ -54,6 +56,9 @@ function emit() {
 }
 
 export function navigate(href: string, options: NavigateOptions = {}) {
+  // A link leads to the page itself, never to its Markdown. Drawn at once, so
+  // the section it names is there to scroll to.
+  if (pageView.get() === "source") flushSync(() => pageView.set("read"));
   const next = parseHref(href);
   const current = readLocation();
   const url = `${next.path}${next.hash ? `#${next.hash}` : ""}`;

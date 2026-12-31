@@ -1,6 +1,7 @@
 import {
   useState,
   useEffect,
+  useLayoutEffect,
   useCallback,
   forwardRef,
   useImperativeHandle,
@@ -10,21 +11,30 @@ import {
   Suspense,
 } from "react";
 import { createPortal } from "react-dom";
+import { EditorView } from "@codemirror/view";
 import CreateNoteModal from "../modals/CreateNoteModal";
 import CodeMirrorEditor from "./CodeMirrorEditor";
 import SelectionToolbar from "./SelectionToolbar";
 import OutlineRail from "./OutlineRail";
 import EditorScrollFade from "./EditorScrollFade";
 import EditorActionsMenu from "./EditorActionsMenu";
+import LinkPreview from "./LinkPreview";
+import { flipDirection, tidyPersianText, toggleFormat } from "./editorCommands";
 import HtmlDocumentEditor from "./HtmlDocumentEditor";
 import { isHtmlDocument } from "../../utils/documentKind";
 import useNotesStore, { SETTINGS_TAB_ID, registerPendingEditFlusher } from "../../store/notesStore";
 import useUIStore from "../../store/uiStore";
 import useSettingsStore, { editorWidthValue, normalizeViewMode } from "../../store/settingsStore";
-import { renderMarkdownPreview } from "./markdownPreview";
+import { startMarkdownRender } from "./markdownPreview";
 import { parseHeadings } from "../../utils/headings";
 import { saveMarkdownFile } from "../../utils/fileSystem";
-import { isolateBidiRuns, resolvePropertiesDirection } from "../../utils/bidi";
+import { detectDocumentDirection, resolvePropertiesDirection } from "../../utils/bidi";
+import { isExternalUrl } from "../../utils/sanitizeHtml";
+import { openExternalUrl } from "../../utils/htmlDocuments";
+import { resolveNoteHref } from "../../utils/noteLinks";
+import { usesCrlf } from "../../utils/lineBreaks";
+import { takeNoteRename } from "../../utils/noteIdentity";
+import { toggleTaskAt } from "../../utils/taskList";
 import { slugify } from "../../utils/slugify";
 import { countWords } from "../../utils/workspaceStats";
 import { getNoteProperties } from "../../utils/frontmatter";
@@ -51,6 +61,35 @@ const getMermaid = () => {
   return mermaidPromise;
 };
 
+const renderDiagrams = async (nodes) => {
+  try {
+    const mermaid = await getMermaid();
+    const isDark = document.documentElement.getAttribute("data-theme") !== "light";
+    const theme = isDark ? "dark" : "default";
+    if (lastReadMermaidTheme !== theme) {
+      lastReadMermaidTheme = theme;
+      mermaid.initialize({
+        startOnLoad: false,
+        theme,
+        securityLevel: "strict",
+        fontFamily: "inherit",
+      });
+    }
+    await mermaid.run({ nodes });
+  } catch (error) {
+    console.error("Mermaid rendering failed:", error);
+  }
+};
+
+// Boxes that stand for a task in this note, not in one embedded in it.
+const TASK_BOX = 'input[type="checkbox"][data-task-line]';
+
+const countLines = (text) => text.split("\n").length;
+
+// Markdown characters rendered at a time in Read mode: a couple of screens,
+// and about a frame's work.
+const PIECE_SIZE = 4000;
+
 // Source / Live / Read, each with a glyph: angle brackets, a pen, an open book.
 const VIEW_MODE_OPTIONS = [
   { id: "source", label: "Source", icon: "m8 7-5 5 5 5M16 7l5 5-5 5" },
@@ -61,6 +100,45 @@ const VIEW_MODE_OPTIONS = [
     icon: "M3 5.5c3-1 6-1 9 1 3-2 6-2 9-1v13c-3-1-6-1-9 1-3-2-6-2-9-1zM12 6.5v13",
   },
 ];
+
+/**
+ * Where each note was last being read, so opening it again, or switching
+ * between Live and Read, lands on the same line instead of at the top.
+ * `line` is what the modes have in common; `top` is exact within one mode.
+ */
+const readingPositions = new Map();
+const POSITION_LIMIT = 200;
+
+const rememberPosition = (noteId, position) => {
+  if (!noteId) return;
+  readingPositions.delete(noteId);
+  readingPositions.set(noteId, position);
+  if (readingPositions.size > POSITION_LIMIT) {
+    readingPositions.delete(readingPositions.keys().next().value);
+  }
+};
+
+/**
+ * Between a source line and a height on the Read page, going by the headings
+ * around it: they are the only blocks whose line is known for certain.
+ */
+const landmarksOf = (container, lastLine) => {
+  const top = container.getBoundingClientRect().top;
+  const marks = [{ line: 1, y: 0 }];
+  for (const el of container.querySelectorAll("[data-line]")) {
+    marks.push({ line: Number(el.dataset.line), y: el.getBoundingClientRect().top - top, el });
+  }
+  marks.push({ line: Math.max(lastLine, marks[marks.length - 1].line), y: container.offsetHeight });
+  return marks;
+};
+const interpolate = (marks, from, to, value) => {
+  let i = 1;
+  while (i < marks.length - 1 && marks[i][from] <= value) i += 1;
+  const a = marks[i - 1];
+  const b = marks[i];
+  const share = b[from] > a[from] ? (value - a[from]) / (b[from] - a[from]) : 0;
+  return a[to] + Math.min(1, Math.max(0, share)) * (b[to] - a[to]);
+};
 
 const MarkdownEditor = forwardRef((props, ref) => {
   const { onOpenKeymapsModal, initialSettingsSection, focusMode = false } = props;
@@ -104,10 +182,40 @@ const MarkdownEditor = forwardRef((props, ref) => {
   // editor pane is capped at, instead of hard-coding its own.
   const measure = editorWidthValue(editorWidth);
 
-  const [markdown, setMarkdown] = useState("");
-  const markdownRef = useRef(markdown);
-  markdownRef.current = markdown;
-  const [debouncedMarkdown, setDebouncedMarkdown] = useState(""); // Debounced for preview
+  // The note's text lives in a ref, not in state: a letter typed must not
+  // re-render this component. While the editor is ahead, `read` fetches the
+  // text from it, and only when something needs it.
+  const textRef = useRef(null);
+  if (textRef.current === null) {
+    textRef.current = { text: getCurrentNote()?.content || "", read: null };
+  }
+  const readText = useCallback(() => {
+    const held = textRef.current;
+    if (held.read) {
+      held.text = held.read();
+      held.read = null;
+    }
+    return held.text;
+  }, []);
+  // Which note the text belongs to, and a counter that moves when the text was
+  // changed from outside the editor, which is the editor's cue to take it.
+  const [source, setSource] = useState({
+    noteId: currentNoteId,
+    version: 0,
+    renamedFrom: null,
+  });
+  // The text a moment after typing stops: for the outline, the counts and Read.
+  const [debouncedMarkdown, setDebouncedMarkdown] = useState(() => textRef.current.text);
+  const loadText = useCallback((text, noteId) => {
+    textRef.current = { text, read: null };
+    setSource((prev) => ({
+      noteId: noteId === undefined ? prev.noteId : noteId,
+      version: prev.version + 1,
+      renamedFrom: null,
+    }));
+    setDebouncedMarkdown(text);
+  }, []);
+  const lineSeparator = useMemo(() => (usesCrlf(readText()) ? "\r\n" : null), [source]);
   // "source" (raw), "live" (inline preview), or "read" (rendered). Persisted,
   // so the editor reopens in whichever mode was picked last.
   const viewMode = normalizeViewMode(editorViewMode);
@@ -131,10 +239,10 @@ const MarkdownEditor = forwardRef((props, ref) => {
 
   const updateTimerRef = useRef(null);
   const savedIndicatorTimerRef = useRef(null);
-  const previewTimerRef = useRef(null); // Timer for debounced preview updates
   const editorRef = useRef(null);
   const editorPaneRef = useRef(null); // Outer scroll container for the editor pane
   const previewPaneRef = useRef(null);
+  const contentAreaRef = useRef(null);
   const highlightTimeoutRef = useRef(null);
   const localEditPendingRef = useRef(false);
   const localEditNoteIdRef = useRef(null);
@@ -230,7 +338,9 @@ const MarkdownEditor = forwardRef((props, ref) => {
       if (!query) return [];
 
       const matches = [];
-      const content = markdown.toLowerCase();
+      const content = (
+        editorRef.current?.getView()?.state.doc.toString() ?? readText()
+      ).toLowerCase();
       const searchTerm = query.toLowerCase();
       let index = 0;
 
@@ -244,7 +354,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
 
       return matches;
     },
-    [markdown]
+    [readText]
   );
 
   // Function to scroll to and highlight a specific match
@@ -372,28 +482,38 @@ const MarkdownEditor = forwardRef((props, ref) => {
   }, [searchMatches, nextMatch, previousMatch, clearSearch]);
 
   useEffect(() => {
-    // Clear pending update when switching notes
+    const leaving = source.noteId;
+    if (leaving && takeNoteRename(leaving, currentNoteId)) {
+      // The same note under a new name or path. The editor keeps what it holds,
+      // which can be ahead of the store by the last few letters.
+      const position = readingPositions.get(leaving);
+      if (position) rememberPosition(currentNoteId, position);
+      setSource((prev) => ({ ...prev, noteId: currentNoteId, renamedFrom: leaving }));
+      if (updateTimerRef.current) clearTimeout(updateTimerRef.current);
+      updateTimerRef.current = null;
+      localEditPendingRef.current = false;
+      localEditNoteIdRef.current = null;
+      // An HTML document has an editor of its own; the copy held here is old.
+      const note = getCurrentNote();
+      if (isHtmlDocument(note)) loadText(note.content || "", currentNoteId);
+      else if (readText() !== (note?.content || "")) scheduleTextSync();
+      return;
+    }
+
+    // Another note. Letters typed in the last moment belong to the one being
+    // left, whichever way it was left.
+    const unsent = localEditPendingRef.current ? localEditNoteIdRef.current : null;
+    if (unsent && unsent !== currentNoteId) updateNote(unsent, readText());
     if (updateTimerRef.current) {
       clearTimeout(updateTimerRef.current);
       updateTimerRef.current = null;
-    }
-    if (previewTimerRef.current) {
-      clearTimeout(previewTimerRef.current);
-      previewTimerRef.current = null;
     }
     localEditPendingRef.current = false;
     localEditNoteIdRef.current = null;
 
     const currentNote = getCurrentNote();
 
-    if (currentNote) {
-      const content = currentNote.content || "";
-      setMarkdown(content);
-      setDebouncedMarkdown(content); // Initialize preview immediately on note switch
-    } else {
-      setMarkdown("");
-      setDebouncedMarkdown("");
-    }
+    loadText(currentNote?.content || "", currentNoteId);
     // Note: dirty state is tracked in the store, not locally
   }, [currentNoteId]); // CRITICAL: Only depend on currentNoteId, not getCurrentNote
 
@@ -406,9 +526,6 @@ const MarkdownEditor = forwardRef((props, ref) => {
       if (savedIndicatorTimerRef.current) {
         clearTimeout(savedIndicatorTimerRef.current);
       }
-      if (previewTimerRef.current) {
-        clearTimeout(previewTimerRef.current);
-      }
     };
   }, []);
 
@@ -420,7 +537,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
   }, []);
 
   const flushPendingNoteUpdate = useCallback(
-    (noteId = currentNoteId, content = markdownRef.current) => {
+    (noteId = currentNoteId, content = readText()) => {
       if (!noteId) return;
 
       if (updateTimerRef.current) {
@@ -434,7 +551,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
         localEditNoteIdRef.current = null;
       }
     },
-    [currentNoteId, updateNote]
+    [currentNoteId, updateNote, readText]
   );
 
   // The store writes notes on its own schedule and from places this component
@@ -443,7 +560,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
   // the store is handed a way to drain that gap before it writes.
   useEffect(() => registerPendingEditFlusher(flushPendingNoteUpdate), [flushPendingNoteUpdate]);
 
-  // Manual save function (reads markdownRef.current so Cmd+S listener doesn't thrash per keystroke)
+  // Manual save function
   const handleSave = useCallback(async () => {
     if (htmlEditorRef.current && isHtmlCurrent) {
       await htmlEditorRef.current.save();
@@ -452,7 +569,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
     if (!currentNoteId || isSaving) return;
 
     const currentNote = getCurrentNote();
-    const latestMarkdown = markdownRef.current;
+    const latestMarkdown = readText();
 
     // Unsaved scratch buffer → Save-As (pick a path), then it becomes a real file.
     if (!currentNote?.filePath) {
@@ -507,6 +624,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
     updateNotePath,
     addNotification,
     isHtmlCurrent,
+    readText,
   ]);
 
   // The write itself is scheduled by the store (see `scheduleAutoSave`), which
@@ -572,6 +690,22 @@ const MarkdownEditor = forwardRef((props, ref) => {
       nextMatch,
       previousMatch,
       clearSearch,
+      runTextCommand: (name) => {
+        const view = editorRef.current?.getView();
+        if (!view) {
+          addNotification("Switch to Source or Live to edit this note.", "info");
+          return;
+        }
+        if (name === "flipDirection") flipDirection(view);
+        if (name === "tidyPersian") {
+          addNotification(
+            tidyPersianText(view) ? "Persian text tidied. ⌘Z brings it back." : "Nothing to tidy.",
+            "info",
+            2400
+          );
+        }
+        view.focus();
+      },
     }),
     [
       setViewMode,
@@ -584,45 +718,37 @@ const MarkdownEditor = forwardRef((props, ref) => {
     ]
   );
 
-  const handleMarkdownChange = (value) => {
-    // Update local state immediately for instant typing
-    setMarkdown(value);
+  // Everything a keystroke costs outside the editor: a note of where to read
+  // the text, and one timer. The store, the outline and the counts follow when
+  // typing pauses.
+  const scheduleTextSync = useCallback(() => {
     localEditPendingRef.current = true;
     localEditNoteIdRef.current = currentNoteId;
-    // Note: dirty state is tracked in the store when updateNote is called
+    if (updateTimerRef.current) clearTimeout(updateTimerRef.current);
+    updateTimerRef.current = setTimeout(() => {
+      updateTimerRef.current = null;
+      const text = readText();
+      setDebouncedMarkdown(text);
+      if (!currentNoteId || localEditNoteIdRef.current !== currentNoteId) return;
+      updateNote(currentNoteId, text);
+      localEditPendingRef.current = false;
+      localEditNoteIdRef.current = null;
+    }, 300);
+  }, [currentNoteId, readText, updateNote]);
 
-    // Debounce preview update to avoid expensive markdown parsing on every keystroke
-    if (previewTimerRef.current) {
-      clearTimeout(previewTimerRef.current);
-    }
-    previewTimerRef.current = setTimeout(() => {
-      setDebouncedMarkdown(value);
-    }, 150); // Update preview 150ms after typing stops
-
-    // Debounce store update to avoid localStorage serialization on every keystroke
-    if (currentNoteId) {
-      const noteIdForUpdate = currentNoteId;
-      if (updateTimerRef.current) {
-        clearTimeout(updateTimerRef.current);
-      }
-
-      updateTimerRef.current = setTimeout(() => {
-        updateNote(noteIdForUpdate, value);
-        if (localEditNoteIdRef.current === noteIdForUpdate) {
-          localEditPendingRef.current = false;
-          localEditNoteIdRef.current = null;
-        }
-        updateTimerRef.current = null;
-      }, 300); // Update store 300ms after typing stops
-    }
-  };
+  const handleDocChange = useCallback(
+    (read) => {
+      textRef.current.read = read;
+      scheduleTextSync();
+    },
+    [scheduleTextSync]
+  );
 
   const handlePropertiesApply = useCallback(
     async (nextMarkdown) => {
       if (!currentNoteId) return;
 
-      setMarkdown(nextMarkdown);
-      setDebouncedMarkdown(nextMarkdown);
+      loadText(nextMarkdown);
       updateNote(currentNoteId, nextMarkdown);
       localEditPendingRef.current = false;
       localEditNoteIdRef.current = null;
@@ -657,7 +783,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
         setIsSaving(false);
       }
     },
-    [currentNoteId, updateNote, getCurrentNote, saveCurrentNoteToDisk, addNotification]
+    [currentNoteId, updateNote, getCurrentNote, saveCurrentNoteToDisk, addNotification, loadText]
   );
 
   const insertMarkdown = (before, after = "", placeholder = "") => {
@@ -666,19 +792,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
     const view = editorRef.current.getView();
     if (!view) return;
 
-    const { from, to } = view.state.selection.main;
-    const selectedText = view.state.sliceDoc(from, to);
-    const replacement = before + (selectedText || placeholder) + after;
-
-    // Calculate new cursor position
-    const newCursorPos = from + before.length + (selectedText || placeholder).length;
-
-    view.dispatch({
-      changes: { from, to, insert: replacement },
-      selection: { anchor: newCursorPos },
-      scrollIntoView: true,
-    });
-
+    toggleFormat(view, { before, after, placeholder });
     view.focus();
   };
 
@@ -688,27 +802,137 @@ const MarkdownEditor = forwardRef((props, ref) => {
     return resolvePropertiesDirection(props) || globalTextDirection || "auto";
   }, [debouncedMarkdown, globalTextDirection]);
 
-  // Memoize preview HTML - only recalculate when debouncedMarkdown changes
-  const previewHtml = useMemo(() => {
-    if (viewMode !== "read") return { __html: "" };
+  // Read mode's page. What is being read is on it before the browser paints;
+  // the rest of a long note follows a piece a frame, downwards first and then
+  // up, with the scroll position held while the page grows above it.
+  const previewRef = useRef(null);
+  const previewJobRef = useRef(null);
+
+  const insertPiece = useCallback((index) => {
+    const job = previewJobRef.current;
+    if (!job || !job.missing.delete(index)) return;
+    const pane = previewPaneRef.current;
+    const piece = job.render(index);
+    for (const box of piece.querySelectorAll(TASK_BOX)) {
+      box.disabled = false;
+    }
+    const diagrams = piece.querySelectorAll(".mermaid");
+    // Growing the page above the reader pushes what they are reading down.
+    // Newer WebKit corrects for that by itself, so the pane opts out of it
+    // (`overflow-anchor`) and the correction is made here, once.
+    const anchor = index < job.first && pane ? job.marks[job.first] : null;
+    const topOf = (mark) => mark.previousElementSibling?.getBoundingClientRect().top ?? 0;
+    const before = anchor ? topOf(anchor) : 0;
+    job.marks[index].before(piece);
+    if (anchor) pane.scrollTop += topOf(anchor) - before;
+    if (diagrams.length > 0) renderDiagrams(diagrams);
+  }, []);
+
+  /** Put the whole note on the page now, for a jump to somewhere in it. */
+  const finishPreview = useCallback(() => {
+    const job = previewJobRef.current;
+    if (!job) return;
+    for (const index of [...job.missing]) insertPiece(index);
+  }, [insertPiece]);
+
+  useLayoutEffect(() => {
+    const container = previewRef.current;
+    const pane = previewPaneRef.current;
+    if (viewMode !== "read" || !container || !pane) return;
+    // The text itself, not the copy that follows it after a pause: someone who
+    // types and turns to Read at once wants to read what they typed.
+    const text = readText();
+    const key = [source.noteId, currentNoteFilePath, rootFolderPath, effectiveTextDirection].join(
+      "\u0000"
+    );
+    const running = previewJobRef.current;
+    // The page already says this: a task ticked on it, or an unrelated render.
+    if (running?.container === container && running.key === key) {
+      if (running.text === text) return;
+    }
+    if (running) cancelAnimationFrame(running.frame);
+
     try {
-      // Use debouncedMarkdown to avoid expensive parsing on every keystroke
-      const safeMarkdown = debouncedMarkdown || "";
-      return {
-        __html: renderMarkdownPreview(safeMarkdown, { textDirection: effectiveTextDirection }),
+      const saved = readingPositions.get(source.noteId);
+      const line = saved?.top > 0 ? saved.line : 1;
+      const { pieces, render } = startMarkdownRender(text, {
+        textDirection: effectiveTextDirection,
+        pieceSize: PIECE_SIZE,
+        taskLines: true,
+      });
+      let first = 0;
+      while (first < pieces.length - 1 && pieces[first + 1].line <= line) first += 1;
+      const marks = pieces.map(() => document.createComment(""));
+      container.replaceChildren(...marks);
+      const job = {
+        container,
+        key,
+        text,
+        render,
+        marks,
+        first,
+        missing: new Set(pieces.keys()),
+        frame: 0,
       };
+      previewJobRef.current = job;
+      insertPiece(first);
+      if (first + 1 < pieces.length) insertPiece(first + 1);
+
+      if (line > 1) {
+        const last = pieces[first + 2]?.line ?? countLines(text);
+        const landmarks = landmarksOf(container, last);
+        landmarks[0].line = pieces[first].line;
+        const y = interpolate(landmarks, "line", "y", line);
+        pane.scrollTop +=
+          container.getBoundingClientRect().top + y - pane.getBoundingClientRect().top;
+      } else {
+        pane.scrollTop = 0;
+      }
+
+      const step = () => {
+        if (previewJobRef.current !== job) return;
+        const rest = [...job.missing];
+        const next = rest.find((index) => index > first) ?? rest[rest.length - 1];
+        if (next === undefined) return;
+        insertPiece(next);
+        job.frame = requestAnimationFrame(step);
+      };
+      job.frame = requestAnimationFrame(step);
     } catch (error) {
       console.error("Markdown rendering error:", error);
-      return { __html: "<p>Error rendering markdown</p>" };
+      container.textContent = "This note could not be rendered.";
     }
     // `currentNoteFilePath` is a dependency because it decides what a relative
     // image path resolves to, even when the markdown itself is unchanged.
-  }, [viewMode, debouncedMarkdown, currentNoteFilePath, rootFolderPath, effectiveTextDirection]);
+  }, [
+    viewMode,
+    debouncedMarkdown,
+    source.noteId,
+    currentNoteFilePath,
+    rootFolderPath,
+    effectiveTextDirection,
+    insertPiece,
+    readText,
+  ]);
 
-  // Cached headings for Read-mode scroll sync (avoids re-parsing the whole doc on every scroll frame).
-  const cachedHeadings = useMemo(() => parseHeadings(debouncedMarkdown), [debouncedMarkdown]);
-  const cachedHeadingsRef = useRef(cachedHeadings);
-  cachedHeadingsRef.current = cachedHeadings;
+  // A layout effect, so that leaving Read mode ends its job before a new visit
+  // starts another. An ordinary effect cleans up after that, and ended the new
+  // one instead.
+  useLayoutEffect(
+    () => () => {
+      cancelAnimationFrame(previewJobRef.current?.frame);
+      previewJobRef.current = null;
+    },
+    [viewMode]
+  );
+
+  const previewDirection = useMemo(
+    () =>
+      effectiveTextDirection === "auto"
+        ? (detectDocumentDirection(debouncedMarkdown) ?? "ltr")
+        : effectiveTextDirection,
+    [debouncedMarkdown, effectiveTextDirection]
+  );
 
   // Memoize status bar calculations - zero-allocation word counter
   const statusBarStats = useMemo(() => {
@@ -723,56 +947,29 @@ const MarkdownEditor = forwardRef((props, ref) => {
     };
   }, [debouncedMarkdown]);
 
-  // Isolate mixed-direction runs in the rendered preview (scoped to previewPaneRef).
+  // Ticking a task in Read mode writes it back to the note.
+  const handlePreviewChange = useCallback(
+    (event) => {
+      const box = event.target;
+      if (!box?.matches?.(TASK_BOX)) return;
+      const text = readText();
+      const next = toggleTaskAt(text, Number(box.dataset.taskLine), box.checked);
+      if (next === text) return;
+      // The page already shows the tick, so there is nothing to draw again.
+      if (previewJobRef.current) previewJobRef.current.text = next;
+      loadText(next);
+      scheduleTextSync();
+    },
+    [loadText, readText, scheduleTextSync]
+  );
+
+  // A native listener: React only reports changes of inputs it rendered.
   useEffect(() => {
-    if (viewMode !== "read") return;
-    const container = previewPaneRef.current?.querySelector(".markdown-preview");
-    if (!container) return;
-    isolateBidiRuns(container);
-  }, [previewHtml, viewMode]);
-
-  // Handle interactive checkboxes in preview - use debouncedMarkdown & proper listener cleanup
-  useEffect(() => {
-    if (viewMode !== "read") return undefined;
-
-    const container = previewPaneRef.current?.querySelector(".markdown-preview");
-    if (!container) return undefined;
-
-    const checkboxes = container.querySelectorAll('input[type="checkbox"]:not(.md-task-custom)');
-    const cleanups = [];
-
-    const handleCheckboxChange = (index) => {
-      const regex = /^(\s*)[-*+]\s+\[([ xX])\]/gm;
-      let matchCount = 0;
-      const newMarkdown = markdownRef.current.replace(regex, (fullMatch, _indent, currentState) => {
-        if (matchCount === index) {
-          matchCount++;
-          const newState = currentState === " " ? "x" : " ";
-          return fullMatch.replace(`[${currentState}]`, `[${newState}]`);
-        }
-        matchCount++;
-        return fullMatch;
-      });
-
-      handleMarkdownChange(newMarkdown);
-    };
-
-    checkboxes.forEach((checkbox, index) => {
-      checkbox.disabled = false;
-      checkbox.style.cursor = "pointer";
-
-      const listener = () => {
-        handleCheckboxChange(index);
-      };
-
-      checkbox.addEventListener("change", listener);
-      cleanups.push(() => checkbox.removeEventListener("change", listener));
-    });
-
-    return () => {
-      cleanups.forEach((fn) => fn());
-    };
-  }, [debouncedMarkdown, viewMode]);
+    const container = previewRef.current;
+    if (viewMode !== "read" || !container) return undefined;
+    container.addEventListener("change", handlePreviewChange);
+    return () => container.removeEventListener("change", handlePreviewChange);
+  }, [viewMode, handlePreviewChange]);
 
   // Copy button on Read-mode code blocks. Live mode wires its own button inside
   // the widget (see `attachCodeChrome`), so this is scoped to the Read pane
@@ -811,39 +1008,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
 
     container.addEventListener("click", handleCopyClick);
     return () => container.removeEventListener("click", handleCopyClick);
-  }, [debouncedMarkdown, viewMode, addNotification]); // Use debouncedMarkdown instead of markdown
-
-  // Render mermaid diagrams after preview HTML is in the DOM (scoped to previewPaneRef)
-  useEffect(() => {
-    if (viewMode !== "read") return;
-
-    const container = previewPaneRef.current?.querySelector(".markdown-preview");
-    if (!container) return;
-
-    const mermaidElements = container.querySelectorAll(".mermaid");
-    if (mermaidElements.length === 0) return;
-
-    getMermaid()
-      .then((mermaid) => {
-        const isDark = document.documentElement.getAttribute("data-theme") !== "light";
-        const theme = isDark ? "dark" : "default";
-        if (lastReadMermaidTheme !== theme) {
-          lastReadMermaidTheme = theme;
-          mermaid.initialize({
-            startOnLoad: false,
-            theme,
-            securityLevel: "strict",
-            fontFamily: "inherit",
-          });
-        }
-        mermaid.run({ nodes: mermaidElements }).catch((err) => {
-          console.error("Mermaid rendering failed:", err);
-        });
-      })
-      .catch((err) => {
-        console.error("Failed to load mermaid:", err);
-      });
-  }, [debouncedMarkdown, viewMode]);
+  }, [viewMode, addNotification]);
 
   const scrollToSubpath = useCallback((subpath) => {
     if (!subpath) return;
@@ -851,7 +1016,8 @@ const MarkdownEditor = forwardRef((props, ref) => {
     const targetId = isBlock ? `block-${subpath.slice(1)}` : slugify(subpath);
 
     // Try Read preview DOM first
-    const previewContainer = previewPaneRef.current?.querySelector(".markdown-preview");
+    finishPreview();
+    const previewContainer = previewRef.current;
     if (previewContainer && targetId) {
       const el = previewContainer.querySelector(`#${CSS.escape(targetId)}`);
       if (el) {
@@ -913,10 +1079,37 @@ const MarkdownEditor = forwardRef((props, ref) => {
     [findNoteByLinkTarget, rootFolderPath, selectNote, addNotification, scrollToSubpath]
   );
 
+  // Any address a note links to. The web opens in the browser, another note in
+  // a tab; nothing ever navigates this window, which is the app.
+  const followHref = useCallback(
+    (href) => {
+      if (!href) return;
+      if (isExternalUrl(href)) {
+        openExternalUrl(href).catch((error) =>
+          addNotification(`Could not open the link: ${error?.message || error}`, "error")
+        );
+        return;
+      }
+      if (href.startsWith("#")) {
+        scrollToSubpath(href.slice(1));
+        return;
+      }
+      const { items } = useNotesStore.getState();
+      const target = resolveNoteHref(href, {
+        notePath: currentNoteFilePath,
+        rootFolderPath,
+        items,
+      });
+      if (target) selectNote(target.id);
+      else addNotification(`“${decodeURI(href)}” is not in this vault.`, "info");
+    },
+    [addNotification, currentNoteFilePath, rootFolderPath, scrollToSubpath, selectNote]
+  );
+
   const handlePreviewClick = useCallback(
     (event) => {
       const target = event.target;
-      if (!(target instanceof HTMLElement)) return;
+      if (!(target instanceof Element)) return;
 
       // Clicking an inline #tag pill toggles that tag filter in the sidebar
       const tagLink = target.closest("a.md-tag[data-tag]");
@@ -937,12 +1130,21 @@ const MarkdownEditor = forwardRef((props, ref) => {
         event.stopPropagation();
         const targetId = anchorLink.getAttribute("href").substring(1);
         if (targetId) {
+          finishPreview();
           const previewContainer = target.closest(".markdown-preview");
           const targetElement = previewContainer?.querySelector(`#${CSS.escape(targetId)}`);
           if (targetElement) {
             targetElement.scrollIntoView({ behavior: "smooth", block: "start" });
           }
         }
+        return;
+      }
+
+      const plainLink = target.closest("[href]:not([data-wikilink-target])");
+      if (plainLink) {
+        event.preventDefault();
+        event.stopPropagation();
+        followHref(plainLink.getAttribute("href"));
         return;
       }
 
@@ -955,7 +1157,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
       const linkTarget = anchor.getAttribute("data-wikilink-target");
       navigateWikiLink(linkTarget);
     },
-    [navigateWikiLink]
+    [navigateWikiLink, followHref]
   );
 
   const handleCreateNoteFromLink = useCallback(
@@ -983,17 +1185,15 @@ const MarkdownEditor = forwardRef((props, ref) => {
     (header) => {
       // Scroll editor to the header line
       if (editorRef.current) {
-        const lines = markdownRef.current.split("\n");
-        let position = 0;
-        for (let i = 0; i < header.line - 1 && i < lines.length; i++) {
-          position += lines[i].length + 1; // +1 for newline
-        }
+        const doc = editorRef.current.getView()?.state.doc;
+        const position = doc ? doc.line(Math.min(Math.max(1, header.line), doc.lines)).from : 0;
         editorRef.current.scrollToPosition(position);
       }
 
       // Also scroll preview to the heading anchor if visible
       if (viewMode === "read") {
-        const previewContainer = previewPaneRef.current?.querySelector(".markdown-preview");
+        finishPreview();
+        const previewContainer = previewRef.current;
         if (previewContainer && header.id) {
           const targetElement = previewContainer.querySelector(`#${CSS.escape(header.id)}`);
           if (targetElement) {
@@ -1002,56 +1202,75 @@ const MarkdownEditor = forwardRef((props, ref) => {
         }
       }
     },
-    [viewMode]
+    [viewMode, readText, finishPreview]
   );
 
-  // Keep the outline rail in sync with what's at the top of the viewport.
-  // Source/Live ask CodeMirror which document position sits at the pane's top
-  // edge; Read walks the rendered headings and picks the last one above it.
+  // The line at the top of the pane, for the outline and for coming back to it.
+  // Source/Live ask CodeMirror; Read places it between the headings around it.
+  const lineAtTop = useCallback(() => {
+    const pane = viewMode === "read" ? previewPaneRef.current : editorPaneRef.current;
+    if (!pane) return null;
+    const rect = pane.getBoundingClientRect();
+
+    if (viewMode === "read") {
+      const container = previewRef.current;
+      if (!container) return null;
+      const y = rect.top + 10 - container.getBoundingClientRect().top;
+      const marks = landmarksOf(container, countLines(readText()));
+      const above = marks.slice(1, -1).filter((mark) => mark.y <= y);
+      return {
+        heading: above[above.length - 1]?.line ?? 1,
+        line: Math.round(interpolate(marks, "y", "line", y)),
+      };
+    }
+
+    const view = editorRef.current?.getView?.();
+    if (!view) return null;
+    const block = view.lineBlockAtHeight(rect.top + 6 - view.documentTop);
+    const { number } = view.state.doc.lineAt(block.from);
+    return { heading: number, line: number };
+  }, [viewMode, readText]);
+
   useEffect(() => {
     const pane = viewMode === "read" ? previewPaneRef.current : editorPaneRef.current;
     if (!pane) return undefined;
 
     let frame = null;
-
     const measure = () => {
       frame = null;
-      const rect = pane.getBoundingClientRect();
-      const probeY = rect.top + 6;
-
-      if (viewMode === "read") {
-        const nodes = pane.querySelectorAll("h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]");
-        let line = 1;
-        let index = 0;
-        for (const node of nodes) {
-          index += 1;
-          if (node.getBoundingClientRect().top <= probeY + 4) line = index;
-          else break;
-        }
-        // Use memoized headings instead of re-parsing the whole document on every scroll frame.
-        setOutlineLine(cachedHeadingsRef.current[line - 1]?.line ?? 1);
-        return;
-      }
-
-      const view = editorRef.current?.getView?.();
-      if (!view) return;
-      const pos = view.posAtCoords({ x: rect.left + 12, y: probeY }, false);
-      if (pos == null) return;
-      setOutlineLine(view.state.doc.lineAt(pos).number);
+      const at = lineAtTop();
+      if (!at) return;
+      setOutlineLine(at.heading);
+      rememberPosition(source.noteId, { mode: viewMode, top: pane.scrollTop, line: at.line });
     };
-
     const onScroll = () => {
-      if (frame !== null) return;
-      frame = requestAnimationFrame(measure);
+      if (frame === null) frame = requestAnimationFrame(measure);
     };
-
-    measure();
     pane.addEventListener("scroll", onScroll, { passive: true });
     return () => {
       pane.removeEventListener("scroll", onScroll);
       if (frame !== null) cancelAnimationFrame(frame);
     };
-  }, [viewMode, focusMode]);
+  }, [viewMode, focusMode, source.noteId, lineAtTop]);
+
+  // Opening a note, or changing how it is shown, returns to where it was being
+  // read. A note opened for the first time starts at its top. (Read mode does
+  // its half where it builds the page.)
+  useLayoutEffect(() => {
+    const saved = readingPositions.get(source.noteId);
+    setOutlineLine(saved?.line ?? 1);
+    if (viewMode === "read") return;
+    const pane = editorPaneRef.current;
+    if (!pane) return;
+    const view = editorRef.current?.getView?.();
+    if (!saved || saved.top <= 0 || !view) {
+      pane.scrollTop = 0;
+      return;
+    }
+    const { doc } = view.state;
+    const { from } = doc.line(Math.min(Math.max(1, saved.line), doc.lines));
+    view.dispatch({ effects: EditorView.scrollIntoView(from, { y: "start", yMargin: 6 }) });
+  }, [source.noteId, viewMode]);
 
   const currentNote = getCurrentNote();
 
@@ -1075,11 +1294,8 @@ const MarkdownEditor = forwardRef((props, ref) => {
       localEditPendingRef.current && localEditNoteIdRef.current === currentNoteId;
     if (!currentNote || hasUnsavedChanges || hasPendingLocalEdit) return;
     const nextContent = currentNote.content || "";
-    if (nextContent !== markdown) {
-      setMarkdown(nextContent);
-      setDebouncedMarkdown(nextContent);
-    }
-  }, [currentNoteId, currentNote?.content, hasUnsavedChanges, markdown]);
+    if (source.noteId === currentNoteId && nextContent !== readText()) loadText(nextContent);
+  }, [currentNoteId, currentNote, hasUnsavedChanges, source.noteId, readText, loadText]);
 
   // Check if we're viewing the settings tab
   if (currentNoteId === SETTINGS_TAB_ID) {
@@ -1274,7 +1490,11 @@ const MarkdownEditor = forwardRef((props, ref) => {
       )}
 
       {/* Content Area */}
-      <div className="flex-1 min-h-0 overflow-hidden relative editor-container">
+      <div
+        ref={contentAreaRef}
+        className="flex-1 min-h-0 overflow-hidden relative editor-container"
+      >
+        <LinkPreview containerRef={contentAreaRef} onOpen={navigateWikiLink} />
         {/* Centered, single-column measure — no bordered card, so the editor
             gets the room. Source/Live/Read all share one calm column. */}
         <div
@@ -1386,11 +1606,16 @@ const MarkdownEditor = forwardRef((props, ref) => {
               >
                 <CodeMirrorEditor
                   ref={editorRef}
-                  value={markdown}
-                  onChange={handleMarkdownChange}
+                  docKey={source.noteId}
+                  docKeyWas={source.renamedFrom}
+                  getValue={readText}
+                  valueVersion={source.version}
+                  onDocChange={handleDocChange}
+                  lineSeparator={lineSeparator}
                   onVimModeChange={handleVimModeChange}
                   onSelectionChange={setSelection}
                   onNavigateWikiLink={navigateWikiLink}
+                  onOpenExternal={followHref}
                   placeholder="Write markdown, select text to format, or press / for blocks…"
                   className={focusMode ? "w-full h-full" : "w-full"}
                   autoHeight={!focusMode}
@@ -1429,11 +1654,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
                   role="region"
                   aria-label={`Markdown preview${currentNote?.name ? ` for ${currentNote.name}` : ""}`}
                 >
-                  <div
-                    className="markdown-preview"
-                    dir={effectiveTextDirection}
-                    dangerouslySetInnerHTML={previewHtml}
-                  />
+                  <div ref={previewRef} className="markdown-preview" dir={previewDirection} />
                 </div>
               </EditorScrollFade>
             )}
@@ -1553,8 +1774,7 @@ const MarkdownEditor = forwardRef((props, ref) => {
             onRestore={(content) => {
               if (!currentNoteId) return;
               updateNote(currentNoteId, content);
-              setMarkdown(content);
-              setDebouncedMarkdown(content);
+              loadText(content);
               setShowHistoryModal(false);
               addNotification("Restored snapshot into editor", "success");
             }}

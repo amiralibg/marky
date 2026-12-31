@@ -2,8 +2,7 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { writeFile } from "@tauri-apps/plugin-fs";
 import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
 import { marked } from "marked";
-import { withRawMediaSrc } from "./attachments";
-import { detectBaseDirection } from "./bidi";
+import { renderForExport } from "./exportHtml";
 
 const PAGE_SIZE = { width: 595.28, height: 841.89 };
 const PAGE_MARGIN = 50;
@@ -108,12 +107,13 @@ const wrapText = (font, text, size, width) => {
 };
 
 export const buildStandaloneHtml = (noteName, markdownContent, markedParser = marked) => {
-  // Rendered with the author's own image paths, not the app's `asset://` URLs —
-  // those resolve to nothing once the file is outside Marky's webview.
-  const htmlContent = withRawMediaSrc(() => markedParser(markdownContent || ""));
-  const baseDir = detectBaseDirection(markdownContent || noteName || "");
+  const { html: htmlContent, direction: baseDir } = renderForExport(
+    noteName,
+    markdownContent,
+    markedParser
+  );
   return `<!DOCTYPE html>
-<html lang="${baseDir === "rtl" ? "fa" : "en"}" dir="auto">
+<html lang="${baseDir === "rtl" ? "fa" : "en"}" dir="${baseDir}">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">

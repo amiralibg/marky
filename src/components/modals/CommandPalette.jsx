@@ -298,6 +298,22 @@ const CommandPalette = ({ isOpen, onClose, onExecuteCommand }) => {
         keywords: ["clipboard", "markdown", "link"],
       },
       {
+        id: "flip-direction",
+        name: "Flip paragraph direction",
+        category: "Current note",
+        icon: TextSizeIcon,
+        action: "flipDirection",
+        keywords: ["rtl", "ltr", "farsi", "persian", "arabic", "bidi", "right to left"],
+      },
+      {
+        id: "tidy-persian",
+        name: "Tidy Persian text",
+        category: "Current note",
+        icon: EditIcon,
+        action: "tidyPersian",
+        keywords: ["farsi", "zwnj", "half space", "nim fasele", "نیم‌فاصله", "ویرایش", "clean up"],
+      },
+      {
         id: "toggle-current-pin",
         name: pinLabel,
         category: "Current note",

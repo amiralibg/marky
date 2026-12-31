@@ -14,7 +14,9 @@ vi.mock("../../utils/clipboard", () => ({
   },
 }));
 
-const { livePreview, blockStepTarget } = await import("./livePreview");
+const { livePreview, livePreviewField, blockStepTarget, sourceOffset, joinFence, splitFence } =
+  await import("./livePreview");
+const { mathSyntax } = await import("./mathSyntax");
 
 // Build a real EditorView (jsdom) with the markdown language + livePreview,
 // then inspect the decoration set the plugin produces for given content and
@@ -23,7 +25,7 @@ function makeView(doc, cursor = 0, { parsed = true } = {}) {
   const state = EditorState.create({
     doc,
     selection: { anchor: cursor },
-    extensions: [markdown({ base: markdownLanguage }), livePreview()],
+    extensions: [markdown({ base: markdownLanguage, extensions: [mathSyntax] }), livePreview()],
   });
   const view = new EditorView({ state, parent: document.body });
   // The first parse only gets 20ms, which a slow CI runner can run out of
@@ -476,7 +478,7 @@ describe("vertical motion into a rendered block", () => {
     return EditorState.create({
       doc: BLOCK_DOC,
       selection: { anchor: doc.line(line).from },
-      extensions: [markdown({ base: markdownLanguage }), livePreview()],
+      extensions: [markdown({ base: markdownLanguage, extensions: [mathSyntax] }), livePreview()],
     });
   };
   // Move the cursor the way CodeMirror's vertical motion would — straight past
@@ -537,5 +539,225 @@ describe("live preview widget reconciliation (typing performance)", () => {
     expect(afterTaskCheckbox).toBe(initialTaskCheckbox);
 
     view.destroy();
+  });
+});
+
+describe("rebuilding only what changed", () => {
+  // Every decoration as text, so two sets can be compared whatever objects
+  // they are made of.
+  const describeSet = (set, doc) => {
+    const out = [];
+    for (const it = set.iter(); it.value; it.next()) {
+      const { spec } = it.value;
+      const what = spec.widget
+        ? `${spec.widget.constructor.name}:${spec.widget.raw ?? spec.widget.source ?? spec.widget.tex ?? spec.widget.checked ?? ""}`
+        : `${spec.class ?? "hidden"}${JSON.stringify(spec.attributes ?? "")}`;
+      out.push(
+        `${it.from}-${it.to} ${what} ${JSON.stringify(doc.sliceString(it.from, Math.min(it.to, it.from + 12)))}`
+      );
+    }
+    return out.sort();
+  };
+  const NOTE = [
+    "---",
+    "title: x",
+    "---",
+    "",
+    "# Title",
+    "",
+    "Some **bold** and `code` with $a^2$ and [a link](https://x.y).",
+    "",
+    "- one *item*",
+    "  - nested",
+    "- [x] done",
+    "  continued line",
+    "",
+    "```js",
+    "const a = 1;",
+    "```",
+    "",
+    "> [!tip] نکته",
+    "> متن",
+    "",
+    "| a | b |",
+    "| - | - |",
+    "| 1 | 2 |",
+    "",
+    "$$",
+    "x + y",
+    "$$",
+    "",
+    "متن فارسی با **تاکید** و [^1]",
+    "",
+    "---",
+    "",
+    "   $$ y $$",
+    "",
+    "last line",
+  ].join("\n");
+
+  // A long run of random edits and cursor moves, each checked against a build
+  // from nothing. The incremental path has no other definition of correct.
+  it.each([7, 8, 9])("always matches a full rebuild (seed %i)", (start) => {
+    let seed = start;
+    const random = (n) => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed % n;
+    };
+    const scraps = [
+      "a",
+      " ",
+      "\n",
+      "**",
+      "`",
+      "- ",
+      "\n\n",
+      "```\n",
+      "$$\n",
+      "> ",
+      "#",
+      "سلام",
+      "|",
+      "---\n",
+    ];
+    view = makeView(NOTE, 0);
+    for (let step = 0; step < 400; step++) {
+      const { doc } = view.state;
+      const at = random(doc.length + 1);
+      const kind = random(10);
+      if (kind < 4) {
+        view.dispatch({ selection: { anchor: at } });
+      } else if (kind < 5) {
+        view.dispatch({ selection: { anchor: at, head: random(doc.length + 1) } });
+      } else if (kind < 8) {
+        const insert = scraps[random(scraps.length)];
+        view.dispatch({ changes: { from: at, insert }, selection: { anchor: at + insert.length } });
+      } else {
+        view.dispatch({ changes: { from: at, to: Math.min(doc.length, at + random(6)) } });
+      }
+      forceParsing(view, view.state.doc.length, 1e9);
+      const live = view.state.field(livePreviewField);
+      const fresh = livePreviewField.create(view.state);
+      const where = `step ${step}`;
+      expect(describeSet(live.decorations, view.state.doc), where).toEqual(
+        describeSet(fresh.decorations, view.state.doc)
+      );
+      expect(describeSet(live.atomics, view.state.doc), where).toEqual(
+        describeSet(fresh.atomics, view.state.doc)
+      );
+      expect(live.widgets, where).toEqual(fresh.widgets);
+    }
+  });
+});
+
+describe("lists, callouts and code in lists", () => {
+  it("draws bullets and hides the dash of a task", () => {
+    view = makeView("intro\n\n- one\n  - two\n- [ ] three", 0);
+    expect(view.dom.querySelectorAll(".cm-lp-bullet")).toHaveLength(2);
+    expect(view.dom.querySelectorAll(".cm-lp-task")).toHaveLength(1);
+    const lines = [...view.dom.querySelectorAll(".cm-lp-li")];
+    expect(lines.map((el) => el.style.getPropertyValue("--lp-depth"))).toEqual(["1", "2", "1"]);
+  });
+
+  it("names a callout that has no title, and shows an icon for one that has", () => {
+    view = makeView("intro\n\n> [!warning]\n> careful\n\n> [!tip] Mine\n> yes", 0);
+    const tags = [...view.dom.querySelectorAll(".cm-lp-callout-tag")];
+    expect(tags.map((el) => el.textContent)).toEqual(["Warning", ""]);
+  });
+
+  it("keeps a list's indentation when code inside it is edited", () => {
+    const doc = "intro\n\n- item\n\n  ```js\n  const a = 1;\n  ```\n";
+    view = makeView(doc, 0);
+    const code = view.dom.querySelector(".cm-lp-render pre > code");
+    expect(code.textContent).toBe("const a = 1;");
+    code.dispatchEvent(new window.FocusEvent("focus"));
+    code.textContent = "const a = 2;\nconst b = 3;";
+    code.dispatchEvent(new window.InputEvent("input", { bubbles: true }));
+    code.dispatchEvent(new window.FocusEvent("blur"));
+    expect(view.state.doc.toString()).toBe(
+      "intro\n\n- item\n\n  ```js\n  const a = 2;\n  const b = 3;\n  ```\n"
+    );
+  });
+
+  it("draws a table cell's formatting until the cell is edited", () => {
+    view = makeView("intro\n\n| a | b |\n| - | - |\n| **bold** x | plain |\n", 0);
+    const cell = view.dom.querySelector('[data-row="1"][data-col="0"]');
+    expect(cell.querySelector("strong").textContent).toBe("bold");
+    cell.dispatchEvent(new window.FocusEvent("focusin", { bubbles: true }));
+    expect(cell.textContent).toBe("**bold** x");
+    cell.textContent = "**bolder** x";
+    cell.dispatchEvent(new window.InputEvent("input", { bubbles: true }));
+    cell.dispatchEvent(new window.FocusEvent("focusout", { bubbles: true }));
+    expect(view.state.doc.toString()).toContain("| **bolder** x | plain |");
+  });
+
+  it("puts the caret on the letter that was clicked", () => {
+    expect(sourceOffset("**bold** x", "bold x", 2)).toBe(4);
+    expect(sourceOffset("[text](url) y", "text y", 6)).toBe(13);
+  });
+});
+
+describe("looking at a block is not editing it", () => {
+  const visit = (el, change) => {
+    el.dispatchEvent(new window.FocusEvent("focus"));
+    el.dispatchEvent(new window.FocusEvent("focusin", { bubbles: true }));
+    if (change !== undefined) {
+      el.textContent = change;
+      el.dispatchEvent(new window.InputEvent("input", { bubbles: true }));
+    }
+    el.dispatchEvent(new window.FocusEvent("blur"));
+    el.dispatchEvent(new window.FocusEvent("focusout", { bubbles: true }));
+  };
+
+  it("leaves tabs, tilde fences, blank lines, pipes and YAML comments alone", () => {
+    const doc = [
+      "---",
+      "# a comment",
+      "title: x",
+      "nested:",
+      "  deep: 1",
+      "---",
+      "",
+      "intro",
+      "",
+      "```make",
+      "all:",
+      "\tcc main.c",
+      "",
+      "```",
+      "",
+      "~~~",
+      "tilde",
+      "~~~",
+      "",
+      "|a|b|",
+      "|-|-|",
+      "|1|2|",
+      "",
+    ].join("\n");
+    view = makeView(doc, doc.indexOf("intro"));
+    const codes = view.dom.querySelectorAll(".cm-lp-render pre > code");
+    expect(codes[0].textContent).toBe("all:\n\tcc main.c\n");
+    codes.forEach((code) => visit(code));
+    visit(view.dom.querySelector("td"));
+    visit(view.dom.querySelector(".frontmatter-value"));
+    expect(view.state.doc.toString()).toBe(doc);
+  });
+
+  it("writes back only what was typed", () => {
+    const doc = "---\n# a comment\ntitle: x\nother: y\n---\n\nintro\n\n~~~make\nall:\n\tcc\n~~~\n";
+    view = makeView(doc, doc.indexOf("intro"));
+    visit(view.dom.querySelector(".cm-lp-render pre > code"), "all:\n\tgcc");
+    visit(view.dom.querySelector(".frontmatter-value"), "z");
+    expect(view.state.doc.toString()).toBe(
+      doc.replace("\tcc", "\tgcc").replace("title: x", "title: z")
+    );
+  });
+
+  it("keeps a fence longer than any inside it", () => {
+    const { opening, closing, code } = splitFence("```md\ntext\n```");
+    expect(joinFence(opening, code, closing)).toBe("```md\ntext\n```");
+    expect(joinFence(opening, "```\ninner\n```", closing)).toBe("````md\n```\ninner\n```\n````");
+    expect(splitFence("```js\nstill typing").code).toBe("still typing");
   });
 });
