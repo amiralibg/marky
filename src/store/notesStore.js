@@ -800,7 +800,7 @@ const settleUnsaved = async (ids) => {
 const movedIds = new Map();
 /** Renames and moves the disk is busy with, by the id the note had. */
 const movesInFlight = new Map();
-/** Counts path changes, so a scan can tell that one happened under it. */
+/** Counts paths made and changed, so a scan can tell one was under it. */
 let pathEpoch = 0;
 
 const currentIdOf = (noteId) => {
@@ -814,12 +814,25 @@ const currentIdOf = (noteId) => {
   return noteId;
 };
 
+/** An id that is a note again leads nowhere else, whoever had it before. */
+const idsInUse = (items) => {
+  for (const item of items) movedIds.delete(item.id);
+};
+
 /**
  * Move a note's file and, the moment the disk answers, the note itself. No scan
  * stands in between: a letter typed during one used to go to the old path.
  */
 const relocateNote = async (noteId, work, changes) => {
-  await settleUnsaved([noteId]);
+  // Until no write runs: one that began as the last one settled would land
+  // after the move and leave a copy of the note at the old path.
+  for (;;) {
+    await settleUnsaved([noteId]);
+    const note = useNotesStore.getState().items.find((item) => item.id === noteId);
+    const save = inFlightSaves.get(normalizePath(note?.filePath));
+    if (!save) break;
+    await save.promise.catch(() => {});
+  }
   const task = (async () => {
     const newPath = await work();
     drainPendingEditorEdits();
@@ -852,22 +865,22 @@ const cancelAllPendingMetadataUpdates = () => {
 };
 
 /**
- * Notes whose bytes on disk cannot have changed since we last read them, keyed
- * by normalized path.
+ * The notes we hold text for, keyed by normalized path.
  *
  * The workspace refresh runs on *every* watcher event — including the ones
  * Marky's own saves produce — and it used to re-read every file in the vault
  * each time. Comparing the scan's `modified`/`size` against what we already
  * hold turns that into reading only what actually changed.
  *
- * A file is only reused when both stats match and are non-zero: a `0` means the
- * platform gave us no metadata, and the safe reading of "unknown" is "re-read".
+ * Whether a file is reused is decided where the scan is asked for, by the stats
+ * sent along (`buildKnownFiles`). Once an entry says "as you have it", what we
+ * have is the answer, stats or no stats: anything else would empty the note.
  */
 const buildReusableContentMap = (previousItems = []) => {
   const map = new Map();
   for (const item of previousItems) {
     if (item.type !== "note" || !item.normalizedPath) continue;
-    if (item.content == null || !item.modified || !item.size) continue;
+    if (item.content == null) continue;
     map.set(item.normalizedPath, item);
   }
   return map;
@@ -966,6 +979,10 @@ const buildItemsFromFolderData = async (
       const cached = reusable.get(normalizedEntry);
       const noteContent = noteContentMap.get(entry.path) || "";
       const isUnchanged = entry.content == null && cached && cached.content != null;
+      // Stats vouch for a text. Ours, kept over a file with other stats, is not
+      // what they were taken from, and zeros have the next scan read the file.
+      const isOther =
+        isUnchanged && (cached.modified !== entry.modified || cached.size !== entry.size);
       items.push({
         id: noteId,
         name: stripExtension(entry.name),
@@ -987,8 +1004,8 @@ const buildItemsFromFolderData = async (
         tags: isUnchanged && cached.tags ? cached.tags : undefined,
         properties: isUnchanged && cached.properties ? cached.properties : undefined,
         // Carried so the next refresh can tell whether this file changed.
-        modified: entry.modified,
-        size: entry.size,
+        modified: isOther ? 0 : entry.modified,
+        size: isOther ? 0 : entry.size,
       });
     }
   });
@@ -1066,6 +1083,7 @@ const useNotesStore = create(
         );
         const preservedIds = new Set(preservedItems.map((item) => item.id));
         const combinedItems = [...fsItems, ...preservedItems].map(ensureNoteMetadata);
+        idsInUse(combinedItems);
         set((current) => ({
           rootFolderPath: folderData.folderPath,
           rootFolderId: rootId,
@@ -1132,6 +1150,11 @@ const useNotesStore = create(
               getIgnorePatterns(),
               buildKnownFiles(get().items)
             );
+            // A move the disk has made and the store has not: the note is still
+            // under its old id, and its unsaved letters with it.
+            while (movesInFlight.size > 0) {
+              await Promise.allSettled(movesInFlight.values());
+            }
           } while (epoch !== pathEpoch);
 
           // The store as it is now. The scan took time, and people type.
@@ -1142,11 +1165,14 @@ const useNotesStore = create(
             folderName: folderNameFromPath(rootFolderPath),
             // A file saved while the scan ran: what we wrote is newer than what
             // it read, and `null` means "as we have it".
-            files: files.map((entry) =>
-              entry.content != null && lastWrites.get(normalizePath(entry.path)) > writesBefore
-                ? { ...entry, content: null }
-                : entry
-            ),
+            files: files.map((entry) => {
+              const path = normalizePath(entry.path);
+              const isNewer =
+                entry.content != null &&
+                lastWrites.get(path) > writesBefore &&
+                state.items.some((item) => item.normalizedPath === path && item.content != null);
+              return isNewer ? { ...entry, content: null } : entry;
+            }),
           };
           const previousItems = state.items;
           const { items: fsItems, rootId } = await buildItemsFromFolderData(
@@ -1274,6 +1300,7 @@ const useNotesStore = create(
             currentNoteId = null;
           }
 
+          idsInUse(combinedItems);
           set({
             items: combinedItems,
             rootFolderId: rootId,
@@ -1382,6 +1409,7 @@ const useNotesStore = create(
 
           try {
             newPath = await createMarkdownFileOnDisk(parentPath, fileName, initialContent);
+            pathEpoch += 1;
             break;
           } catch (error) {
             lastError = error;
@@ -1503,6 +1531,7 @@ const useNotesStore = create(
               `${baseName}.html`,
               buildHtmlDocumentTemplate(baseName)
             );
+            pathEpoch += 1;
           } catch (error) {
             lastError = error;
             if (error?.message && /exists/i.test(error.message)) {
@@ -1672,9 +1701,11 @@ const useNotesStore = create(
       saveNoteToDisk: async (askedId, { forceSnapshot = false } = {}) => {
         // Not while its file is changing places: the write would bring the old
         // one back.
-        const move = movesInFlight.get(askedId);
-        if (move) await move.catch(() => {});
-        const noteId = currentIdOf(askedId);
+        let noteId = currentIdOf(askedId);
+        while (movesInFlight.has(noteId)) {
+          await movesInFlight.get(noteId).catch(() => {});
+          noteId = currentIdOf(askedId);
+        }
         const note = get().items.find((item) => item.id === noteId && item.type === "note");
 
         if (!note?.filePath) {

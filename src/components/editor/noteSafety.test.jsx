@@ -22,10 +22,11 @@ const move = (from, to) => {
   return to;
 };
 let slowWrite = null;
-// How long the disk takes over anything, in milliseconds.
+// How long the disk takes over a "write", "move", "list" or "read", in
+// milliseconds.
 let lag = () => 0;
-const wait = () => {
-  const ms = lag();
+const wait = (work) => {
+  const ms = lag(work);
   return ms ? new Promise((resolve) => setTimeout(resolve, ms)) : undefined;
 };
 
@@ -37,31 +38,34 @@ vi.mock("../../utils/fileSystem", () => ({
     return `${folder}/${name}`;
   }),
   renameEntryOnDisk: vi.fn(async (path, name) => {
-    await wait();
+    await wait("move");
     const done = move(path, path.replace(/[^/]*$/, name));
-    await wait();
+    await wait("move");
     return done;
   }),
-  deleteEntryOnDisk: vi.fn(),
+  deleteEntryOnDisk: vi.fn(async (path) => {
+    disk.delete(path);
+  }),
   moveEntryOnDisk: vi.fn(async (path, folder) => {
-    await wait();
+    await wait("move");
     const done = move(path, `${folder}/${path.split("/").pop()}`);
-    await wait();
+    await wait("move");
     return done;
   }),
   readWorkspaceFiles: vi.fn(async (_root, _ignore, known = []) => {
+    await wait("list");
     const files = [...disk].map(([path, content]) => ({
       path,
       name: path.split("/").pop(),
       is_dir: false,
       modified: stamp.get(path),
-      size: content.length + 1,
+      size: content.length,
       content: known.some((file) => file.path === path && file.modified === stamp.get(path))
         ? null
         : content,
     }));
     // Read now, delivered later: what a save does in between is not in it.
-    await wait();
+    await wait("read");
     return [
       { path: "/v/Sub", name: "Sub", is_dir: true, modified: 0, size: 0, content: null },
       ...files,
@@ -70,7 +74,7 @@ vi.mock("../../utils/fileSystem", () => ({
   scanWorkspaceAttachments: vi.fn(async () => []),
   writeMarkdownFileOnDisk: vi.fn(async (path, text) => {
     if (slowWrite) await slowWrite;
-    await wait();
+    await wait("write");
     put(path, text);
   }),
   saveMarkdownFile: vi.fn(),
@@ -254,7 +258,7 @@ describe("the disk", () => {
     type(" one");
     await tick(2400);
     let scanned;
-    lag = () => 50;
+    lag = (work) => (work === "read" ? 50 : 0);
     act(() => {
       scanned = store().refreshRootFromDisk({ silent: true });
     });
@@ -340,6 +344,138 @@ describe("the disk", () => {
     expect(disk.get("/v/A.md")).toBe("theirs");
   });
 
+  it("keeps the first words of an empty note when a scan ends over their save", async () => {
+    await act(async () => {
+      await store().createNote(null, "", "Empty");
+    });
+    await tick(1);
+    lag = (work) => (work === "read" ? 50 : 0);
+    let scanned;
+    act(() => {
+      scanned = store().refreshRootFromDisk({ silent: true });
+    });
+    await tick(1);
+    type("first words");
+    await act(async () => {
+      await store().flushAllPendingSaves();
+    });
+    await tick(100);
+    await act(async () => scanned);
+    expect(shown()).toBe("first words");
+    expect(store().getCurrentNote().content).toBe("first words");
+    await tick(5000);
+    expect(disk.get("/v/Empty.md")).toBe("first words");
+  });
+
+  it("does not give a deleted note's last letters to the one that had its name", async () => {
+    await act(async () => {
+      await store().renameItem(idOf("/v/A.md"), "C");
+    });
+    await act(async () => {
+      await store().createNote(null, "", "A");
+    });
+    await tick(1);
+    expect(store().currentNoteId).toBe(idOf("/v/A.md"));
+    type("thrown away");
+    await act(async () => {
+      await store().deleteItem(idOf("/v/A.md"));
+    });
+    await tick(5000);
+    expect(store().items.find((item) => item.id === idOf("/v/C.md")).content).toBe("note A");
+    expect(disk.get("/v/C.md")).toBe("note A");
+    expect(disk.has("/v/A.md")).toBe(false);
+  });
+
+  it("leaves no copy behind when a save starts just as a note is renamed", async () => {
+    lag = (work) => (work === "write" ? 50 : 5);
+    toEnd();
+    type(" one");
+    await tick(400);
+    let renamed;
+    act(() => {
+      renamed = store().renameItem(idOf("/v/A.md"), "C");
+    });
+    await tick(10);
+    type(" two");
+    act(() => {
+      store().flushNoteSave(idOf("/v/A.md"));
+    });
+    await tick(1000);
+    await act(async () => renamed);
+    await tick(5000);
+    expect(disk.has("/v/A.md")).toBe(false);
+    expect(disk.get("/v/C.md")).toBe("note A one two");
+    expect(shown()).toBe("note A one two");
+  });
+
+  it("keeps letters typed during a rename when a scan ends in the middle of it", async () => {
+    lag = (work) => (work === "move" ? 500 : 5);
+    let renamed;
+    let scanned;
+    act(() => {
+      renamed = store().renameItem(idOf("/v/A.md"), "C");
+    });
+    await tick(10);
+    toEnd();
+    type(" meanwhile");
+    await tick(500);
+    expect(disk.has("/v/C.md")).toBe(true);
+    act(() => {
+      scanned = store().refreshRootFromDisk({ silent: true });
+    });
+    await tick(1500);
+    await act(async () => Promise.all([renamed, scanned]));
+    expect(shown()).toBe("note A meanwhile");
+    await tick(5000);
+    expect(disk.get("/v/C.md")).toBe("note A meanwhile");
+    expect(disk.has("/v/A.md")).toBe(false);
+  });
+
+  it("still sees an outside change that a scan read right after our own save", async () => {
+    toEnd();
+    type(" mine");
+    await tick(400);
+    lag = (work) => (work === "list" ? 50 : 0);
+    let scanned;
+    act(() => {
+      scanned = store().refreshRootFromDisk({ silent: true });
+    });
+    await tick(1);
+    await act(async () => {
+      await store().saveNoteToDisk(idOf("/v/A.md"));
+    });
+    put("/v/A.md", "theirs");
+    await tick(100);
+    await act(async () => scanned);
+    lag = () => 0;
+    await act(async () => {
+      await store().refreshRootFromDisk({ silent: true });
+    });
+    await tick(5000);
+    expect(shown()).toBe("theirs");
+    expect(disk.get("/v/A.md")).toBe("theirs");
+  });
+
+  it("does not lose a new note to a scan that began before it", async () => {
+    lag = (work) => (work === "read" ? 50 : 0);
+    let scanned;
+    act(() => {
+      scanned = store().refreshRootFromDisk({ silent: true });
+    });
+    await tick(20);
+    lag = () => 0;
+    await act(async () => {
+      await store().createNote(null, "", "New");
+    });
+    await tick(1);
+    type("kept");
+    await tick(1000);
+    await act(async () => scanned);
+    await tick(5000);
+    expect(shown()).toBe("kept");
+    expect(disk.get("/v/New.md")).toBe("kept");
+  });
+
   it("ticks the task that was clicked, whatever else looks like one", async () => {
     put("/v/Inner.md", "- [ ] inside another note");
     put(
@@ -364,51 +500,94 @@ describe("the disk", () => {
 });
 
 describe("a long session", () => {
-  // Every note's text begins with its own name, so a crossed wire shows.
-  it.each([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])(
-    "never crosses notes or loses text (seed %i)",
-    async (seed) => {
-      let state = seed * 7919;
+  // Every note's text begins with its own name, so a crossed wire shows. On a
+  // slow disk people type, scans run and saves start while others are under way.
+  const seeds = Array.from(
+    { length: Number(import.meta.env.VITE_NOTE_SEEDS) || 12 },
+    (_, i) => i + 1
+  );
+  it.each(seeds.flatMap((seed) => [`${seed} fast`, `${seed} slow`]))(
+    "never crosses notes or loses text (seed %s)",
+    async (name) => {
+      const slow = name.endsWith("slow");
+      let state = parseInt(name, 10) * 7919;
       const random = (n) => (state = (state * 48271) % 2147483647) % n;
+      if (slow) lag = () => random(60);
       const expected = new Map([
         ["/v/A.md", "note A"],
         ["/v/B.md", "note B"],
       ]);
+      const running = [];
+      const start = (work) => act(() => void running.push(work()));
+      const scan = () => start(() => store().refreshRootFromDisk({ silent: true }));
+      const flush = () => start(() => store().flushAllPendingSaves());
       let at = "/v/A.md";
       let live = true;
+      const write = (word) => {
+        toEnd();
+        type(word);
+        expected.set(at, expected.get(at) + word);
+      };
       for (let step = 0; step < 60; step++) {
-        const action = random(8);
-        if (action < 4 && live) {
-          const word = ` ${step}`;
-          toEnd();
-          type(word);
-          expected.set(at, expected.get(at) + word);
+        const action = random(slow ? 11 : 8);
+        if (action < 4) {
+          if (live) write(` ${step}`);
         } else if (action === 4) {
           const paths = [...expected.keys()];
           at = paths[random(paths.length)];
           await open(at);
         } else if (action === 5) {
-          const name = ["source", "live", "read"][random(3)];
-          await mode(name);
-          live = name !== "read";
+          const view = ["source", "live", "read"][random(3)];
+          await mode(view);
+          live = view !== "read";
         } else if (action === 6) {
           const next = `/v/N${step}.md`;
-          await act(async () => {
-            await store().renameItem(idOf(at), `N${step}`);
+          let done = false;
+          let renamed;
+          act(() => {
+            renamed = store()
+              .renameItem(idOf(at), `N${step}`)
+              .finally(() => (done = true));
           });
+          for (let i = 0; slow && !done && i < 40; i++) {
+            await tick(random(30));
+            const meanwhile = random(8);
+            if (meanwhile === 0 && live) write(` ${step}.${i}`);
+            if (meanwhile === 1) scan();
+            if (meanwhile === 2) flush();
+          }
+          await tick(slow ? 2000 : 1);
+          await act(async () => renamed);
           await tick(1);
           expected.set(next, expected.get(at));
           expected.delete(at);
           at = next;
-        } else {
+        } else if (action === 7) {
           await tick(random(4) * 700);
+        } else if (action === 8) {
+          scan();
+        } else if (action === 9) {
+          flush();
+        } else {
+          const next = `/v/New${step}.md`;
+          start(() => store().createNote(null, "", `New${step}`));
+          await tick(1000);
+          at = next;
+          expected.set(at, "");
+          if (live) write(`note ${step}`);
         }
         if (live) expect(shown(), `step ${step}`).toBe(expected.get(at));
       }
+      await tick(5000);
+      await act(async () => {
+        await Promise.all(running);
+      });
+      lag = () => 0;
       await act(async () => {
         await store().flushAllPendingSaves();
       });
-      for (const [path, text] of expected) expect(disk.get(path), path).toBe(text);
+      expected.set("/v/Win.md", "line one\r\nline two\r\nline three\r\n");
+      expect(Object.fromEntries(disk)).toEqual(Object.fromEntries(expected));
     }
   );
 });
